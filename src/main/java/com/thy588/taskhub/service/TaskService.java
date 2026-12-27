@@ -34,6 +34,8 @@ public class TaskService {
      */
     @Transactional
     public Task submit(String idempotencyKey, String taskType, String payload) {
+        //根据幂等键进行查库操作，检查是否已有任务
+        //这里的查库操作会有并发性能问题，大量请求都去执行大量的io操作，性能肯定很差
         Task existing = taskMapper.selectByIdempotencyKey(idempotencyKey);
         if (existing != null) {
             return existing;
