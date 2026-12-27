@@ -1,0 +1,22 @@
+spring:
+  datasource:
+    url: jdbc:mysql://127.0.0.1:3306/taskhub?useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    username: root
+    # 密码只通过环境变量 MYSQL_PASSWORD 传入，不写死在任何提交到仓库的文件里
+    password: ${MYSQL_PASSWORD:}
+  sql:
+    init:
+      # 启动时自动执行 schema.sql（CREATE TABLE IF NOT EXISTS，可重复执行）
+      mode: always
+      schema-locations: classpath:schema.sql
+      encoding: UTF-8
+
+mybatis:
+  mapper-locations: classpath:mapper/*.xml
+  configuration:
+    # 数据库下划线字段名自动映射到 Java 驼峰属性
+    map-underscore-to-camel-case: true
+
+logging:
+  level:
+    com.thy588.taskhub: debug

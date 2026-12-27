@@ -1,0 +1,12 @@
+# 构建产物
+target/
+
+# IDE
+.idea/
+*.iml
+
+# 本地配置（含敏感信息，绝不提交）
+application-local.yml
+
+# 日志
+*.log

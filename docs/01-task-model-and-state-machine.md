@@ -132,9 +132,22 @@ WHERE id=? AND owner=? AND status='PROCESSING';
 | 多 Worker 同时抢同一任务 | 条件 UPDATE，影响行数定胜负 |
 | 被回收后旧消费者写结果 | 写入前条件验权，影响行数=0 则放弃 |
 
-## 7. 测试验证结果
+## 7. 测试验证结果（2026-12-27）
 
-待实现后补充（单元测试 + 故障注入验证）。
+**单元/集成测试**：`mvn test` 7/7 通过（TaskServiceTest 3、TaskMapperTest 4），BUILD SUCCESS。
+
+关键证据（测试日志）：
+- 合法转换 WAITING→PROCESSING：守卫 UPDATE 影响行数 1；
+- 非法转换（WAITING 直接跳 SUCCEEDED）：影响行数 0，状态保持 WAITING 不变；
+- 幂等键重复插入抛 DuplicateKeyException；
+- 并发兜底路径（查询为空→插入冲突→复查返回原任务）由单元测试覆盖。
+
+**端到端验证**（真实启动应用 + curl + 查库）：
+- 同一幂等键 uk-live-001 连续 POST 两次：两次响应 id 均为 6，库中只有一条记录；
+- 不同幂等键 uk-live-002：正常创建 id=7；
+- 结论：幂等三重保障（先查询→插入→唯一索引兜底）工作正常，重复提交不会产生第二条任务。
+
+**已知改进点**：新建任务的响应返回的是内存对象，createdAt/updatedAt 为 null（数据库默认值未回填）。改进方式：插入后按主键回查再返回。留作后续迭代。
 
 ## 8. 尚未掌握 / 后续展开
 
@@ -146,3 +159,4 @@ WHERE id=? AND owner=? AND status='PROCESSING';
 ## 进展日志
 
 - 2026-12-27：状态机与表结构定稿（含重试耗尽→DEAD 的修正）。持久层选定 MyBatis（原子抢占与验权 SQL 在 mapper 中显式可见，契合教学目标）。GitHub 仓库：github.com/thy588/TaskHub。下一步：第 1 周实现（工程骨架、建表、提交接口、轮询领取执行、测试与故障验证）。
+- 2026-12-27：第 1 周实现完成——Spring Boot 3.2.5 + MyBatis 工程骨架、schema.sql 落库（taskhub 库）、幂等提交接口、受守卫的状态转换；mvn test 7/7 通过；端到端重复提交验证通过（同 key 两次 POST 只产生一条记录）。代码与文档提交 GitHub。

@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper
+        PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!-- 任务表的 SQL 全部显式写在这里，便于审查每一条语句的可靠性语义 -->
+<mapper namespace="com.thy588.taskhub.mapper.TaskMapper">
+
+    <resultMap id="taskMap" type="com.thy588.taskhub.domain.Task">
+        <id property="id" column="id"/>
+        <result property="idempotencyKey" column="idempotency_key"/>
+        <result property="taskType" column="task_type"/>
+        <result property="payload" column="payload"/>
+        <result property="status" column="status"/>
+        <result property="owner" column="owner"/>
+        <result property="leaseDeadline" column="lease_deadline"/>
+        <result property="retryCount" column="retry_count"/>
+        <result property="maxRetries" column="max_retries"/>
+        <result property="nextExecuteTime" column="next_execute_time"/>
+        <result property="lastError" column="last_error"/>
+        <result property="result" column="result"/>
+        <result property="createdAt" column="created_at"/>
+        <result property="updatedAt" column="updated_at"/>
+    </resultMap>
+
+    <!-- 新任务一律以 WAITING 进入状态机；useGeneratedKeys 把自增主键回填到 task.id -->
+    <insert id="insert" parameterType="com.thy588.taskhub.domain.Task"
+            useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO task (idempotency_key, task_type, payload, status, retry_count, max_retries, next_execute_time)
+        VALUES (#{idempotencyKey}, #{taskType}, #{payload}, #{status}, #{retryCount}, #{maxRetries}, #{nextExecuteTime})
+    </insert>
+
+    <select id="selectById" resultMap="taskMap">
+        SELECT * FROM task WHERE id = #{id}
+    </select>
+
+    <select id="selectByIdempotencyKey" resultMap="taskMap">
+        SELECT * FROM task WHERE idempotency_key = #{idempotencyKey}
+    </select>
+
+    <!--
+        状态守卫转换：WHERE 同时要求 id 匹配且当前状态等于 fromStatus。
+        单条 UPDATE 本身原子，因此"读状态-判断-写回"之间不可能插入其他线程的修改。
+    -->
+    <update id="updateStatusWithGuard">
+        UPDATE task
+        SET status = #{toStatus}, updated_at = NOW()
+        WHERE id = #{id} AND status = #{fromStatus}
+    </update>
+
+</mapper>
