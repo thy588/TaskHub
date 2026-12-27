@@ -199,3 +199,4 @@ WHERE id=? AND owner=? AND status='PROCESSING';
 - 2026-12-27：状态机与表结构定稿（含重试耗尽→DEAD 的修正）。持久层选定 MyBatis（原子抢占与验权 SQL 在 mapper 中显式可见，契合教学目标）。GitHub 仓库：github.com/thy588/TaskHub。下一步：第 1 周实现（工程骨架、建表、提交接口、轮询领取执行、测试与故障验证）。
 - 2026-12-27：第 1 周实现完成——Spring Boot 3.2.5 + MyBatis 工程骨架、schema.sql 落库（taskhub 库）、幂等提交接口、受守卫的状态转换；mvn test 7/7 通过；端到端重复提交验证通过（同 key 两次 POST 只产生一条记录）。代码与文档提交 GitHub。
 - 2026-12-27：学员评审发现 submit 的 check-then-act 竞态（SELECT 非保障，仅为快速路径；保障归于唯一约束 + INSERT + catch 兜底）。幂等实现知识地图已整理（9.2）。submit 表达修正方案 A/B/C 待学员选择（9.3）。
+- 2026-12-27：环境记录——本机安装 Redis 未成（官方 MSI 需管理员提权；NuGet 便携包下载失败），尝试产生的垃圾文件已清理。决定改用学员虚拟机中的 Redis：第 2 周设计与编码阶段不依赖本机 Redis，测试验证阶段由学员启动虚拟机 Redis。submit 表达修正 A/B/C 仍待定，不阻塞第 2 周。
