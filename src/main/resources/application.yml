@@ -10,6 +10,12 @@ spring:
       mode: always
       schema-locations: classpath:schema.sql
       encoding: UTF-8
+  data:
+    redis:
+      # 第 2 周：任务分发通道。虚拟机 Redis 启动后按实际地址用环境变量覆盖
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      # password: ${REDIS_PASSWORD:}
 
 mybatis:
   mapper-locations: classpath:mapper/*.xml

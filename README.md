@@ -17,7 +17,8 @@
 1. MySQL 8.x，数据库 `taskhub`（`schema.sql` 已提供；Spring Boot 启动时也会自动执行建表）
 2. 设置环境变量 `MYSQL_PASSWORD` 为本地 MySQL 密码（密码不写进任何提交到仓库的文件）
    - IDEA：Run/Debug Configurations → Environment variables → 添加 `MYSQL_PASSWORD=你的密码`
-3. 运行 `TaskhubApplication.main()`，或 `mvn spring-boot:run`
+3. 第 2 周起需要 Redis（计划由虚拟机提供）：设置 `REDIS_HOST` / `REDIS_PORT`，默认 127.0.0.1:6379；Redis 不可用时应用启动失败（fail-fast）
+4. 运行 `TaskhubApplication.main()`，或 `mvn spring-boot:run`
 
 ## API
 

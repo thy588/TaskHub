@@ -43,6 +43,12 @@
             <scope>runtime</scope>
         </dependency>
 
+        <!-- Spring Data Redis：第 2 周起用于 Redis Streams 任务分发 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+
         <!-- Lombok：自动生成 getter/setter/构造器，减少样板代码 -->
         <dependency>
             <groupId>org.projectlombok</groupId>

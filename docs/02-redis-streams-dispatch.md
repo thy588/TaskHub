@@ -1,0 +1,108 @@
+# TaskHub 设计记录 02：Redis Streams 分发链路（第 2 周）
+
+> 日期：2026-12-27（第 2 周）
+> 状态：设计定稿，模块 1（基础设施）实现中
+
+## 1. 问题背景
+
+第 1 周只有 MySQL 状态机，没有分发通道——任务提交后停留在 WAITING，无人送达执行者。
+第 2 周的问题：任务如何从 MySQL 进入分发通道，并被多个 Worker 竞争领取，且保证不丢、不重复执行。
+
+选型（全局指令既定）：Redis Streams，承担任务消息分发；MySQL 仍是任务状态与数据的唯一真相来源。
+
+## 2. 初始理解（学员方案要点）
+
+- 消费者组的价值最初理解为"组间订阅隔离"——正确但非核心；经场景题纠正，核心是**组内竞争**：同一条消息同一时刻只分配给组内一个消费者。
+- ack 时序答对：写库成功后再 ack。但最初认为"发了 ack 就不存在重复消费"——错误。经纠正理解：写库成功与 ack 之间存在崩溃窗口，消息未确认会留在 PEL 被重投递，**重复投递是常态而非异常**。
+- 消息体选择 ID 引用（正确）。
+- 消费循环答对前置读库判状态，但缺少 claim 步骤与 owner/lease_deadline 字段（经评审补齐）。
+
+## 3. 补充的知识
+
+1. **Stream**：Redis 5.0 的追加日志；XADD 写入，消息 ID 为 毫秒时间戳-序号；随 RDB/AOF 持久化。
+2. **消费者组**：XGROUP CREATE 创建；组内竞争投递；每个组维护独立游标。
+3. **PEL（Pending Entries List）**：已投递未 ack 的消息清单；ack 后消息离开 PEL；XAUTOCLAIM 只处理 PEL 中的消息（已 ack 的无法被故障回收）。
+4. **XACK 时序**：处理成功 + 库提交后才 ack；commit-ack 窗口崩溃 → 重投递。
+5. **至少一次投递 + 消费端幂等**：一对配套机制，不丢任务的代价是必须能识别重复。
+6. **claim（领取）**：MySQL 侧守卫抢占 WAITING→PROCESSING，写 owner + lease_deadline。
+7. **原则**：流驱动、库决策——流是投递通道不是查询索引；Redis 消息存在与否不是任务完成的依据。
+
+## 4. 最终方案
+
+### 4.1 提交链路
+
+1. 幂等插库（WAITING）——第 1 周逻辑不变；
+2. XADD 到 `taskhub:stream`，消息体 `{taskId: <id>}`；
+3. 返回 201。
+
+已知窗口：库提交成功后、XADD 之前崩溃 → 任务滞留 WAITING，无人领取。**第 3 周用 Transactional Outbox 关闭此窗口**。
+
+防御：Worker 收到消息但读不到任务行（幽灵消息）→ ack + 告警日志。
+
+### 4.2 消费循环（Worker）
+
+`XREADGROUP(>, block 2s, count 1)` 阻塞循环：
+
+1. 读库 `selectById(taskId)`
+   - 无行 → ack + 告警日志（幽灵消息）
+2. 按状态分支：
+
+| 库状态 | 动作 |
+|---|---|
+| WAITING | claim：守卫 UPDATE（WAITING→PROCESSING，写 owner + lease_deadline）。影响行数 1 → 执行业务 → 守卫提交 PROCESSING→SUCCEEDED（写 result）→ ack；影响行数 0 → ack + 跳过（别人抢到了） |
+| PROCESSING | 本周简化：ack + 跳过 + 日志（第 4 周租约/XAUTOCLAIM 精细化） |
+| SUCCEEDED | ack + 跳过（幂等消费核心） |
+| DEAD | ack + 跳过 + 日志 |
+
+3. 不 ack 的分支（消息留 PEL 等待重投递）：业务执行抛异常；守卫提交影响行数 0（所有权已丢失）。第 3 周重试机制接管。
+
+### 4.3 claim SQL
+
+```sql
+UPDATE task
+SET status='PROCESSING', owner=#{workerId}, lease_deadline=#{now+30s}
+WHERE id=#{id} AND status='WAITING'
+```
+
+影响行数 = 1 抢到；= 0 放弃。
+
+### 4.4 消息体
+
+只存任务 ID 引用，不存 payload 全量。理由：单一真相来源（payload 只在库一份）、消息体积最小、与"Redis 只投递通知"的职责分离一致。
+消息 ID（ms-seq）仅用于追踪与 PEL 管理，**不作为幂等依据**——幂等依据永远是 MySQL 状态。
+
+## 5. 权衡取舍
+
+- **库先行双写**：实现简单；残留"库提交后、XADD 前"窗口 → 第 3 周 Outbox 关闭。
+- **ID 引用 vs 全量 payload**：选引用；方案二（自包含）的好处是 Worker 不依赖库，但库正是状态真相，库挂了执行无意义。
+- **PROCESSING 分支本周简化（ack+跳过）**：真正的"持有中崩溃恢复"靠第 4 周的租约 + XAUTOCLAIM + 重投递配合。
+- **手动 while 循环 vs StreamMessageListenerContainer**：本周用手动阻塞循环（XREADGROUP 语义完全可见，契合教学）；容器抽象留到第 5 周 Starter 评估。
+- **Redis 不可用时启动失败（fail-fast）**：第 2 周系统已硬依赖 Redis，隐藏依赖比崩溃更有害。
+
+## 6. 关键异常场景
+
+| 场景 | 处理 |
+|---|---|
+| 同一任务消息被重投递（commit 后 ack 前崩溃） | 前置读库发现 SUCCEEDED → ack + 跳过，不重复执行 |
+| 多 Worker 同时收到同一条消息（广播假设/重投递） | claim 守卫 UPDATE 只有一人胜出；其余人 ack + 跳过 |
+| 执行业务抛异常 | 不 ack，消息留 PEL，等待重投递（第 3 周重试接管） |
+| 守卫提交影响行数 0（所有权中途丢失） | 不 ack + 错误日志；消息重投递后由新持有者处理 |
+| 幽灵消息（库无此行） | ack + 告警 |
+| 消费者组重复创建（重启） | BUSYGROUP 异常视为正常 |
+| 库提交后、XADD 前崩溃 | 任务滞留 WAITING（第 3 周 Outbox） |
+| 组重建后重放旧消息 | 从 0 开始消费 + 幂等分支，天然兼容 |
+
+## 7. 测试验证结果
+
+待 Redis 在线后补充（模块 4 集成测试）。当前状态：编译级验证通过，运行级验证因本机无 Redis（学员虚拟机提供）推迟。
+
+## 8. 尚未掌握 / 后续展开
+
+- XAUTOCLAIM 与租约回收的配合（第 4 周）
+- Transactional Outbox 关闭双写窗口（第 3 周）
+- 批量拉取与消费性能（第 4 周）
+- StreamMessageListenerContainer 容器模式（第 5 周 Starter 评估）
+
+## 进展日志
+
+- 2026-12-27：分发链路设计定稿（提交双写、消费循环、分支表、claim SQL、消息体 ID 引用）。进入实现：模块 1 Redis 连接与建组基础设施。
