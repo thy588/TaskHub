@@ -10,3 +10,6 @@ application-local.yml
 
 # 日志
 *.log
+
+# 会话上传的图片工件（对话引用，非项目文件，绝不提交）
+.qoder-input-images/
