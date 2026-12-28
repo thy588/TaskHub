@@ -78,6 +78,8 @@ WHERE id=#{id} AND status='WAITING'
 - **PROCESSING 分支本周简化（ack+跳过）**：真正的"持有中崩溃恢复"靠第 4 周的租约 + XAUTOCLAIM + 重投递配合。
 - **手动 while 循环 vs StreamMessageListenerContainer**：本周用手动阻塞循环（XREADGROUP 语义完全可见，契合教学）；容器抽象留到第 5 周 Starter 评估。
 - **Redis 不可用时启动失败（fail-fast）**：第 2 周系统已硬依赖 Redis，隐藏依赖比崩溃更有害。
+- **submit 不声明 @Transactional**：insert 单语句自身原子；事务包裹会让 XADD 发生在库提交之前，违反先库后流。
+- **XADD 失败抛异常**：调用方感知失败并可安全重试（幂等键兜底），优于静默吞掉造成任务静默滞留。
 
 ## 6. 关键异常场景
 
@@ -92,9 +94,19 @@ WHERE id=#{id} AND status='WAITING'
 | 库提交后、XADD 前崩溃 | 任务滞留 WAITING（第 3 周 Outbox） |
 | 组重建后重放旧消息 | 从 0 开始消费 + 幂等分支，天然兼容 |
 
-## 7. 测试验证结果
+## 7. 测试验证结果（2026-12-28）
 
-待 Redis 在线后补充（模块 4 集成测试）。当前状态：编译级验证通过，运行级验证因本机无 Redis（学员虚拟机提供）推迟。
+**单元/集成测试**：mvn test 9/9 通过（TaskServiceTest 4、TaskMapperTest 4、StreamDispatcherTest 1），BUILD SUCCESS。测试环境：本地 MySQL + 虚拟机 Redis（192.168.47.132:6379，Docker redis:6.2.14）。
+
+**端到端验证**（真实启动应用 + curl + 查库 + 原始 RESP 协议直查 Redis 流）：
+- 同一幂等键 uk-live2-001 连续 POST 两次：两次响应 id 均为 23；不同幂等键 uk-live2-002：创建 id=24；
+- MySQL：task 表恰好 2 条新记录（23、24，均 WAITING）；
+- 应用日志：[Dispatch] 任务 23 → 消息 ID=1798442058032-0；任务 24 → 消息 ID=1798442058135-0，恰好两条，重复提交未重复写流；
+- Redis 直查（RESP 协议）：XLEN taskhub:stream = 2；XREAD 确认两条消息体分别为 {taskId=23}、{taskId=24}；
+- 启动日志走 BUSYGROUP 分支（组已存在，重启幂等 ✓）；
+- 结论：先库后流双写 + 幂等不重复写流，端到端成立。
+
+**测试踩坑记录**（真实性）：StreamDispatcherTest 初版两个错误——① ArgumentCaptor 与 StreamOperations 泛型重载方法绑定失败（改为 doAnswer 捕获真实参数断言）；② 字段初始化器先于 @Mock 注入执行导致 NPE（改为 @InjectMocks）。生产代码始终正确（Mockito 交互日志证实 add 被以正确参数调用）。
 
 ## 8. 尚未掌握 / 后续展开
 
@@ -106,3 +118,5 @@ WHERE id=#{id} AND status='WAITING'
 ## 进展日志
 
 - 2026-12-27：分发链路设计定稿（提交双写、消费循环、分支表、claim SQL、消息体 ID 引用）。进入实现：模块 1 Redis 连接与建组基础设施。
+- 2026-12-28：Redis 环境就绪——虚拟机 Docker 容器 redis:6.2.14（容器名 redis-high-version），192.168.47.132:6379，无认证，宿主直连 PONG 验证通过。原生 7.0.15 systemd 服务因 6379 被容器占用未启用（203/EXEC 根因是二进制缺失，已修复；但端口冲突使其秒退，改用容器方案）。
+- 2026-12-28：模块 1 完成（TaskStreamConfig：依赖、配置、启动幂等建组，BUSYGROUP 分支经真实重启验证）。模块 2 完成（提交双写：TaskService 去掉 @Transactional 保证先库后流；新增 StreamDispatcher，消息体 {taskId}；XADD 失败抛异常）。mvn test 9/9；端到端验证通过（同 key 两次 POST 只写库一条、只写流一条，XLEN=2，XREAD 确认消息体 taskId=23/24）。
