@@ -48,4 +48,18 @@
         WHERE id = #{id} AND status = #{fromStatus}
     </update>
 
+    <!-- claim：原子抢占，同时写持有者与租约截止时间 -->
+    <update id="claim">
+        UPDATE task
+        SET status = 'PROCESSING', owner = #{owner}, lease_deadline = #{leaseDeadline}, updated_at = NOW()
+        WHERE id = #{id} AND status = 'WAITING'
+    </update>
+
+    <!-- 守卫提交成功：验证 id + 持有者 + 状态，所有权丢失则结果作废 -->
+    <update id="markSucceeded">
+        UPDATE task
+        SET status = 'SUCCEEDED', result = #{result}, updated_at = NOW()
+        WHERE id = #{id} AND owner = #{owner} AND status = 'PROCESSING'
+    </update>
+
 </mapper>

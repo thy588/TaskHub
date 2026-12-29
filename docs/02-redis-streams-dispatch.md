@@ -80,6 +80,8 @@ WHERE id=#{id} AND status='WAITING'
 - **Redis 不可用时启动失败（fail-fast）**：第 2 周系统已硬依赖 Redis，隐藏依赖比崩溃更有害。
 - **submit 不声明 @Transactional**：insert 单语句自身原子；事务包裹会让 XADD 发生在库提交之前，违反先库后流。
 - **XADD 失败抛异常**：调用方感知失败并可安全重试（幂等键兜底），优于静默吞掉造成任务静默滞留。
+- **Worker 用 daemon 线程**：崩溃时未 ack 的消息自然留 PEL，由重投递机制恢复——至少一次投递让突然死亡变得安全。
+- **集成测试与 Worker 隔离**：Worker 打 @Profile("!test")，test profile 不启动消费线程，避免集成测试消费真实流消息。
 
 ## 6. 关键异常场景
 
@@ -108,6 +110,11 @@ WHERE id=#{id} AND status='WAITING'
 
 **测试踩坑记录**（真实性）：StreamDispatcherTest 初版两个错误——① ArgumentCaptor 与 StreamOperations 泛型重载方法绑定失败（改为 doAnswer 捕获真实参数断言）；② 字段初始化器先于 @Mock 注入执行导致 NPE（改为 @InjectMocks）。生产代码始终正确（Mockito 交互日志证实 add 被以正确参数调用）。
 
+**模块 3b（Worker 消费循环）验证（2026-12-29）**：
+- 编译 ✓；分支表单测 8/8 ✓（幽灵消息、终态跳过、PROCESSING 简化规则、claim 未胜出、未注册类型降级、happy path、执行异常不 ack、守卫提交失败不 ack）——连同此前单测共 13/13 绿；
+- 集成测试（TaskMapperTest 4 个）本次未通过：**环境原因，非代码原因**——虚拟机 Redis 192.168.47.132:6379 连接超时（VM 关机/挂起或 IP 变更），TaskStreamConfig 按 fail-fast 设计拒绝启动，上下文加载失败。Redis 恢复后重跑预期 17/17；
+- 端到端消费演示（流中 2 条真实消息 → Worker 消费 → 23 号 SUCCEEDED、24 号降级跳过）待 Redis 恢复后执行。
+
 ## 8. 尚未掌握 / 后续展开
 
 - XAUTOCLAIM 与租约回收的配合（第 4 周）
@@ -122,3 +129,4 @@ WHERE id=#{id} AND status='WAITING'
 - 2026-12-28：模块 1 完成（TaskStreamConfig：依赖、配置、启动幂等建组，BUSYGROUP 分支经真实重启验证）。模块 2 完成（提交双写：TaskService 去掉 @Transactional 保证先库后流；新增 StreamDispatcher，消息体 {taskId}；XADD 失败抛异常）。mvn test 9/9；端到端验证通过（同 key 两次 POST 只写库一条、只写流一条，XLEN=2，XREAD 确认消息体 taskId=23/24）。
 - 2026-12-28：Redis 清理——删除 49 个与本项目无关的 key（大麦票务、bloom filter、秒杀、shop/blog 课程、登录 token、雪花 ID 等其他学习项目数据；删除 login:token 会使相应学习系统的已登录会话失效），保留 taskhub:stream。验证：DBSIZE=1、XLEN taskhub:stream=2、消费者组 taskhub-workers 完好（consumers=0、pending=0）。
 - 2026-12-28：第 2 周阶段检验（手册第四节六项能力）完成。结果：Q2 消息体设计答对（优秀）；Q1 链路不完整 + catch 路径误解（纠正：重复提交大多数走 SELECT 快速路径，catch 只处理窄竞态窗口）；Q3(a) 跨库事务误解（纠正：MySQL 与 Redis 之间无事务，Outbox 是第 3 周的正解）；Q3(b) 方向对，补齐 PEL/idle 阈值/XAUTOCLAIM/新 Worker 读库判态四要素；Q4 经补课后复述通过（时序精确化：危险窗口在 XADD 与库提交之间，非执行顺序问题）。进入模块 3a（处理器抽象）。
+- 2026-12-29：模块 3a 流程纠正（学员指出"未学习就写代码"——属实，3a 补课：先讲接口契约/输入输出/失败语义/路由原理 → 复述检验 → 草稿按学员设计评审）。模块 3b 实现：StreamWorker（daemon 消费线程，XREADGROUP BLOCK 2s COUNT 1，workerId=hostname-UUID前8位，@Profile("!test) 隔离）+ StreamMessageProcessor（分支表：WAITING→claim→路由执行→守卫提交；终态/幽灵/降级 ack+跳过；执行异常与守卫失败不 ack）+ TaskMapper.claim/markSucceeded。降级策略定稿 (a) ack+跳过+ERROR 告警（后果：未注册类型任务滞留 WAITING，第 3 周 (c) 转 DEAD 治理）。单测 13/13 绿；集成验证待虚拟机 Redis 恢复（连接超时，VM 可能关机或 IP 变更）。

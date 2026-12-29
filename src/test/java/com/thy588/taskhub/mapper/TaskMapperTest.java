@@ -5,6 +5,7 @@ import com.thy588.taskhub.domain.TaskStatus;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -21,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * 类上的 @Transactional 保证每个测试结束后回滚，不污染数据。
  */
 @SpringBootTest
+@ActiveProfiles("test")
 @Transactional
 class TaskMapperTest {
 

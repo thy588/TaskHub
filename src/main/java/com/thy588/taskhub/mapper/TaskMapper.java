@@ -5,6 +5,8 @@ import com.thy588.taskhub.domain.TaskStatus;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 
+import java.time.LocalDateTime;
+
 /**
  * 任务持久层。
  *
@@ -38,4 +40,24 @@ public interface TaskMapper {
     int updateStatusWithGuard(@Param("id") Long id,
                               @Param("fromStatus") TaskStatus fromStatus,
                               @Param("toStatus") TaskStatus toStatus);
+
+    /**
+     * claim：Worker 领取任务（原子抢占）。
+     *
+     * <p>WAITING → PROCESSING，同时写入持有者 owner 与租约截止时间 lease_deadline。
+     * WHERE 带 status='WAITING' 守卫：并发领取时只有一人胜出（影响行数 1）。
+     */
+    int claim(@Param("id") Long id,
+              @Param("owner") String owner,
+              @Param("leaseDeadline") LocalDateTime leaseDeadline);
+
+    /**
+     * 守卫提交执行成功：PROCESSING → SUCCEEDED，写入执行结果。
+     *
+     * <p>WHERE 同时验证 id、owner（执行者必须是当前持有者）与 status——
+     * 防止"执行中途所有权被回收"的 Worker 写入过期结果（重复执行的最后防线）。
+     */
+    int markSucceeded(@Param("id") Long id,
+                      @Param("owner") String owner,
+                      @Param("result") String result);
 }

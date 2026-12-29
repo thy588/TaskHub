@@ -16,6 +16,7 @@ import java.util.stream.Collectors;
  * 新增任务类型 = 新增一个 @Component 处理器实现，无需修改 Worker 代码
  * （第 5 周 Starter 会把它抽象成可扩展的注册机制）。
  */
+//将worker与实际的不同处理业务解耦，将不同任务对应的处理器统一注册到注册表，方便worker按照任务类型查找对应处理器
 @Component
 public class TaskHandlerRegistry {
 
