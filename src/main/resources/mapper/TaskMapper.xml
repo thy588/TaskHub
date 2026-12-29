@@ -62,4 +62,11 @@
         WHERE id = #{id} AND owner = #{owner} AND status = 'PROCESSING'
     </update>
 
+    <!-- 释放 claim：降级/放弃场景，任务回到 WAITING（清 owner 与租约） -->
+    <update id="releaseClaim">
+        UPDATE task
+        SET status = 'WAITING', owner = NULL, lease_deadline = NULL, updated_at = NOW()
+        WHERE id = #{id} AND owner = #{owner} AND status = 'PROCESSING'
+    </update>
+
 </mapper>

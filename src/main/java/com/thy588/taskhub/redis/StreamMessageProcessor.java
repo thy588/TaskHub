@@ -98,10 +98,11 @@ public class StreamMessageProcessor {
 
         TaskHandler handler = handlerRegistry.getHandler(task.getTaskType());
         if (handler == null) {
-            // 降级策略 (a)：未注册类型，ack+跳过+ERROR 告警。
-            // 诚实后果：任务行滞留 WAITING（第 3 周方案 (c) 转 DEAD 时治理）
-            log.error("[Worker] 任务 {} 的类型 [{}] 未注册处理器，ack+跳过，任务滞留 WAITING 待治理",
-                    task.getId(), task.getTaskType());
+            // 降级策略 (a)：未注册类型 → 释放 claim（守卫回 WAITING，清 owner/租约）→ ack + ERROR 告警。
+            // 释放后任务可被后续部署了新处理器的版本重新领取；第 3 周方案 (c) 将其转 DEAD 治理。
+            int released = taskMapper.releaseClaim(task.getId(), workerId);
+            log.error("[Worker] 任务 {} 的类型 [{}] 未注册处理器，claim 已释放（影响 {} 行），ack+跳过，回到 WAITING 待治理",
+                    task.getId(), task.getTaskType(), released);
             return true;
         }
 

@@ -60,4 +60,11 @@ public interface TaskMapper {
     int markSucceeded(@Param("id") Long id,
                       @Param("owner") String owner,
                       @Param("result") String result);
+
+    /**
+     * 释放 claim：PROCESSING → WAITING，清 owner 与租约。
+     * 用于降级场景（未注册类型等）——任务回到可被重新领取的状态，
+     * 待后续版本部署了新处理器后可被正常消费。
+     */
+    int releaseClaim(@Param("id") Long id, @Param("owner") String owner);
 }

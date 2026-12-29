@@ -104,17 +104,19 @@ class StreamMessageProcessorTest {
         verify(handler, never()).execute(any());
     }
 
-    /** 未注册类型（降级 a）：claim 成功但不执行，ack */
+    /** 未注册类型（降级 a）：claim 成功 → 释放 claim 回 WAITING → 不执行，ack */
     @Test
     void unregisteredTypeIsDegradedAndAcked() {
         Task t = waitingTask(5L, "sms");
         when(taskMapper.selectById(5L)).thenReturn(t);
         when(taskMapper.claim(eq(5L), eq(WORKER_ID), any())).thenReturn(1);
+        when(taskMapper.releaseClaim(eq(5L), eq(WORKER_ID))).thenReturn(1);
         when(handlerRegistry.getHandler("sms")).thenReturn(null);
 
         assertTrue(processor.process(recordOf(5L), WORKER_ID));
 
         verify(handlerRegistry).getHandler("sms");
+        verify(taskMapper).releaseClaim(eq(5L), eq(WORKER_ID));
         verify(handler, never()).execute(any());
     }
 

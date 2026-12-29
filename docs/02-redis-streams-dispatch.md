@@ -82,6 +82,7 @@ WHERE id=#{id} AND status='WAITING'
 - **XADD 失败抛异常**：调用方感知失败并可安全重试（幂等键兜底），优于静默吞掉造成任务静默滞留。
 - **Worker 用 daemon 线程**：崩溃时未 ack 的消息自然留 PEL，由重投递机制恢复——至少一次投递让突然死亡变得安全。
 - **集成测试与 Worker 隔离**：Worker 打 @Profile("!test")，test profile 不启动消费线程，避免集成测试消费真实流消息。
+- **降级 (a) 的完整动作**：claim 后发现未注册类型 → 释放 claim（守卫 UPDATE 回 WAITING，清 owner/租约）→ ack + ERROR 告警。任务可被后续部署了新处理器的版本重新领取；第 3 周方案 (c) 将其转 DEAD 治理。释放 claim 是代码自查发现的修正：否则任务滞留 PROCESSING 且消息已 ack，形成"占着不留"的孤儿状态。
 
 ## 6. 关键异常场景
 
@@ -113,7 +114,12 @@ WHERE id=#{id} AND status='WAITING'
 **模块 3b（Worker 消费循环）验证（2026-12-29）**：
 - 编译 ✓；分支表单测 8/8 ✓（幽灵消息、终态跳过、PROCESSING 简化规则、claim 未胜出、未注册类型降级、happy path、执行异常不 ack、守卫提交失败不 ack）——连同此前单测共 13/13 绿；
 - 集成测试（TaskMapperTest 4 个）本次未通过：**环境原因，非代码原因**——虚拟机 Redis 192.168.47.132:6379 连接超时（VM 关机/挂起或 IP 变更），TaskStreamConfig 按 fail-fast 设计拒绝启动，上下文加载失败。Redis 恢复后重跑预期 17/17；
-- 端到端消费演示（流中 2 条真实消息 → Worker 消费 → 23 号 SUCCEEDED、24 号降级跳过）待 Redis 恢复后执行。
+- 端到端消费演示（2026-12-29 真实执行，MySQL + 虚拟机 Redis 三方交叉验证）：应用启动后 Worker（workerId=LAPTOP-MRGD8U6G-dccbe550）自动消费流中消息——
+  - taskId 23（send-email）：claim → 演示处理器执行 → 守卫提交 SUCCEEDED（result 与 owner 落库）→ ack（msgId=1798442058032-0）；
+  - taskId 24（sms 未注册）：claim → 释放 claim（守卫回 WAITING，清 owner，影响 1 行）→ ack + ERROR 告警（msgId=1798442058135-0），DB 验证 24 号回到 WAITING/owner=NULL；
+  - 新提交 uk-live3-001（id=35）：HTTP POST → 库 → 流 → 消费 → SUCCEEDED 全程约 4 秒（msgId=1798538564699-0）；
+  - XLEN=3（ack 不删消息，流保留历史）；应用日志含 3 条"已 ack"记录与 1 条降级 ERROR。
+- 实现偏差修正：降级分支原实现 claim 后不释放（任务滞留 PROCESSING 的孤儿状态），已加 releaseClaim 守卫 UPDATE 修正并补充单测验证。
 
 ## 8. 尚未掌握 / 后续展开
 
@@ -130,3 +136,4 @@ WHERE id=#{id} AND status='WAITING'
 - 2026-12-28：Redis 清理——删除 49 个与本项目无关的 key（大麦票务、bloom filter、秒杀、shop/blog 课程、登录 token、雪花 ID 等其他学习项目数据；删除 login:token 会使相应学习系统的已登录会话失效），保留 taskhub:stream。验证：DBSIZE=1、XLEN taskhub:stream=2、消费者组 taskhub-workers 完好（consumers=0、pending=0）。
 - 2026-12-28：第 2 周阶段检验（手册第四节六项能力）完成。结果：Q2 消息体设计答对（优秀）；Q1 链路不完整 + catch 路径误解（纠正：重复提交大多数走 SELECT 快速路径，catch 只处理窄竞态窗口）；Q3(a) 跨库事务误解（纠正：MySQL 与 Redis 之间无事务，Outbox 是第 3 周的正解）；Q3(b) 方向对，补齐 PEL/idle 阈值/XAUTOCLAIM/新 Worker 读库判态四要素；Q4 经补课后复述通过（时序精确化：危险窗口在 XADD 与库提交之间，非执行顺序问题）。进入模块 3a（处理器抽象）。
 - 2026-12-29：模块 3a 流程纠正（学员指出"未学习就写代码"——属实，3a 补课：先讲接口契约/输入输出/失败语义/路由原理 → 复述检验 → 草稿按学员设计评审）。模块 3b 实现：StreamWorker（daemon 消费线程，XREADGROUP BLOCK 2s COUNT 1，workerId=hostname-UUID前8位，@Profile("!test) 隔离）+ StreamMessageProcessor（分支表：WAITING→claim→路由执行→守卫提交；终态/幽灵/降级 ack+跳过；执行异常与守卫失败不 ack）+ TaskMapper.claim/markSucceeded。降级策略定稿 (a) ack+跳过+ERROR 告警（后果：未注册类型任务滞留 WAITING，第 3 周 (c) 转 DEAD 治理）。单测 13/13 绿；集成验证待虚拟机 Redis 恢复（连接超时，VM 可能关机或 IP 变更）。
+- 2026-12-29：环境根因解决——VM 内双 Redis（原生 7.0.15 systemd 服务 + Docker 6.2.14 容器）重启后争抢 6379。修复：禁用原生 redis.service、Docker 容器设 --restart=always（重启自愈）。mvn test 17/17；真实消费演示通过（证据见第 7 节）；降级分支自查修正（新增 TaskMapper.releaseClaim）。
