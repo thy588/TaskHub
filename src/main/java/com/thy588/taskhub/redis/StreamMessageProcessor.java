@@ -45,8 +45,13 @@ public class StreamMessageProcessor {
      * @param workerId 本工位的标识（写入 owner，参与守卫）
      * @return true=可以 ack（已终态处理或已降级跳过）；false=不能 ack（消息留 PEL 等待重投递）
      */
+    //往后的性能考虑：
+    // 消息一直存在流中，前面先拿到任务id，紧接着就是查库操作
+    // 可以查完库后再放到缓存中
+    // 往后拿到任务id可以直接查缓存不用查库
     public boolean process(MapRecord<String, ?, ?> record, String workerId) {
         Object taskIdObj = record.getValue().get("taskId");
+        //为什么会null，什么情况会触发，taskidobj这个是什么
         if (taskIdObj == null) {
             log.warn("[Worker] 消息缺少 taskId 字段，ack+跳过: msgId={}", record.getId());
             return true;
@@ -54,12 +59,14 @@ public class StreamMessageProcessor {
         Long taskId;
         try {
             taskId = Long.valueOf(taskIdObj.toString());
+            //taskid本身可能出现异常
         } catch (NumberFormatException e) {
             log.warn("[Worker] taskId 非法，ack+跳过: msgId={}, taskId={}", record.getId(), taskIdObj);
             return true;
         }
-
+//-------------------------------以上是拿到任务id--------------------------------------------------------
         Task task = taskMapper.selectById(taskId);
+        //这一步是前面投递消息的时候，先写库再投流可能出现的异常，导致投流成功而写库失败
         if (task == null) {
             log.warn("[Worker] 幽灵消息：任务 {} 在 MySQL 不存在，ack+跳过", taskId);
             return true;
@@ -88,10 +95,13 @@ public class StreamMessageProcessor {
 
     /** WAITING 分支：claim 抢占 → 路由处理器执行 → 守卫提交 */
     private boolean processWaiting(Task task, String workerId) {
+        //worker占有任务并处理的截止时间：当前时间加30秒
         int claimRows = taskMapper.claim(task.getId(), workerId,
                 LocalDateTime.now().plusSeconds(LEASE_SECONDS));
+        //原子操作，update语句会返回影响的行数，影响0行代表抢占失败
         if (claimRows == 0) {
             // 抢占失败：其他工位已领取，本条消息对本工位已完成使命
+            //为什么未胜出要发ack，这不就代表了消息已经被消费了吗，但是实际上抢占失败和已消费是两个东西
             log.debug("[Worker] 任务 {} claim 未胜出，ack+跳过", task.getId());
             return true;
         }
@@ -118,6 +128,7 @@ public class StreamMessageProcessor {
         int commitRows = taskMapper.markSucceeded(task.getId(), workerId, result);
         if (commitRows == 0) {
             // 守卫提交失败：所有权中途丢失（被监管者回收），本次执行结果作废
+            //任务执行成功但是更新状态失败，为什么
             log.error("[Worker] 任务 {} 守卫提交失败（所有权已丢失），不 ack", task.getId());
             return false;
         }

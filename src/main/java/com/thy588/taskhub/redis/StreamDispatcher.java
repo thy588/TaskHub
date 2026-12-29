@@ -30,7 +30,7 @@ public class StreamDispatcher {
         this.redisTemplate = redisTemplate;
     }
 
-    /** 任务入库成功后调用，把任务 ID 写入分发流 */
+    //任务入库成功后调用，把任务 ID 写入分发流
     public void dispatch(Long taskId) {
         try {
             RecordId recordId = redisTemplate.opsForStream().add(
