@@ -178,7 +178,54 @@ Worker：读库分支 → claim(守卫+退避条件) → 处理器执行 → mar
 
 ## 7. 测试验证结果
 
-待实现后补充（模块 3-M1 至 3-M6 的验收证据）。
+**3-M1 至 3-M5 代码全部实现；测试 31/31 通过；端到端与 3 项故障注入已有实测证据；2 项验证仍未完成（见"未验证"）。**
+
+### 已实现
+
+- **3-M1 持久层**：`schema.sql`（outbox_event 表 + task 两新列）、`sql/V3__week3_outbox.sql`（既有库一次性迁移）、`OutboxEvent` / `OutboxEventStatus`、`OutboxEventMapper`（insert / selectById / claimPending / selectSending / markSent / revertToPending / resetOrphanSending / countActiveByTaskId）、`TaskMapper` 扩展（claim 退避条件、markFailedRetry、markDead、selectDueWaiting、updateDispatchMeta）
+- **3-M2 提交改造**：`TaskService.submit` 事务回归（同事务写 task + outbox_event），撤掉直接 XADD；`StreamDispatcher` 改为 `dispatchPayload(String payloadJson)`（relay 唯一 XADD 作者）；幂等表达落地方案 B（去掉 SELECT 快速路径，见 docs/01 第 9.3 节）
+- **3-M3 relay**：`outbox/OutboxRelay`——`@PostConstruct` 孤儿重置 + `@Scheduled(fixedDelay=5000)` 抢占/转发/标记循环（失败回退 PENDING + last_error）
+- **3-M4 scanner + 退避**：`util/BackoffUtil`（全抖动指数，`random(0, 2^min(k,10))` 秒）、`outbox/OutboxScanner`——到期扫描 + 冷却过滤 + 防风暴过滤 + 单任务事务写事件与投流元数据
+- **3-M5 Worker 失败分支 + 降级 (c)**：`StreamMessageProcessor` 执行异常走路 B（退避三元组 + ack；耗尽转 DEAD + ack；守卫失败不 ack）；未注册类型直接 `markDead`
+- 启用 `@EnableScheduling`；relay / scanner 均 `@Profile("!test")`，与 StreamWorker 一致
+- 演示处理器 `handler/impl/AlwaysFailHandler`（`task_type=fail-demo`，每次抛异常）——仅为重试/死信取证而加
+
+### 已验证（实测证据，2026-12-30）
+
+**测试**：`mvn test` **31/31 通过**（真实 MySQL + 虚拟机 Redis），修复后连跑两次结果稳定。
+
+| 测试类 | 例数 | 覆盖 |
+|---|---|---|
+| `OutboxEventMapperTest` | 7 | 三态流转、CAS 抢占与 limit、孤儿重置、防风暴计数、SENT 终态 |
+| `TaskMapperTest` | 11 | claim 退避闸门（未到期拒绝/到期放行）、退避三元组、所有权守卫、DEAD、到期扫描、投流元数据独立性 |
+| `StreamMessageProcessorTest` | 8 | 分支表、未注册转 DEAD、异常退避 + ack、守卫失败不 ack |
+| `TaskServiceTest` | 4 | 方案 B：重复提交撞唯一索引 → 复查返回且不写事件；新提交同事务写 PENDING 事件 |
+| `StreamDispatcherTest` | 1 | `dispatchPayload` 消息体内容 |
+
+**端到端**（本地 MySQL 8.0 + 虚拟机 Redis 6.2.14）：
+
+| 场景 | 结果 | 证据 |
+|---|---|---|
+| Outbox 完整链路 | ✅ | 任务 134（send-email）：POST → 事件 PENDING → relay 转发 → Worker → SUCCEEDED；事件表 3 条全部 SENT |
+| 历史滞留自动止血 | ✅ | 第 2 周滞留的 6/7/24 号被 scanner 补投（`dispatch_count=1`）：6 号 SUCCEEDED；7/24 号（未注册类型）转 DEAD，`last_error="未注册处理器: sms"` |
+| 降级 (c) 未注册转 DEAD | ✅ | 任务 135（sms）提交后直接 DEAD，无热环 |
+| relay 崩溃窗口 | ✅ | 注入事件 49 为 SENDING（模拟 XADD 成功、标 SENT 前宕机）→ 重启后 `resetOrphanSending` 影响 1 行 → relay 重转发 1 条（产生重复消息）→ Worker 读库见 SUCCEEDED → **ack+跳过，未重复执行** |
+
+### 未验证（诚实清单）
+
+1. **重试→死信端到端**：`AlwaysFailHandler` 已实现并打包，但验证时虚拟机 Redis 掉线、应用 fail-fast 未能启动，任务未提交成功。**"可重试"这一靶子目前只有单测证据，没有运行时证据。**
+2. **Redis 停机时提交不丢**：未执行。另有一处设计澄清——`TaskStreamConfig` 启动 fail-fast，Redis 不在线时应用起不来，因此该场景只能验证"**运行中 Redis 掉线**"：应用已启动 → 停 Redis → 提交（提交路径不碰 Redis，任务+事件照常落库）→ 恢复 Redis → relay 重试转发。
+3. **第 3 周反向讲解**（docs/05 第 7 节 5 题）未做。
+4. **流裁剪、relay 多实例、dispatch_count 封顶**：第 4 周课题，见第 8 节。
+
+### 实现中与定稿的差异（需知悉）
+
+1. **【缺陷修复】提交路径不再写 `next_execute_time`，留 NULL = 立即可执行**：集成测试实测发现 MySQL `DATETIME`（无小数秒）写入带小数秒的值会**四舍五入到下一秒**（实测 `17:46:27.700` → `17:46:28`），导致 M1 新增的 `next_execute_time <= NOW()` 闸门在约半秒内不成立，任务刚提交就可能领不到（靠 scanner 自愈，但白跑一轮）。NULL 由 claim / selectDueWaiting 的 `IS NULL` 分支处理，彻底不依赖应用与数据库的时钟。
+2. **claim 的退避条件写成 `(next_execute_time IS NULL OR next_execute_time <= NOW())`**：定稿写的是裸 `next_execute_time <= NOW()`，但该列可空，NULL 参与比较得 NULL → 恒不成立，历史上 `next_execute_time` 为 NULL 的行会被永久拒领。
+3. **relay 抢占采用"批量 CAS + 再查 SENDING"两步**（定稿第 4.3 节即此形态）。前提是单实例 + 启动孤儿重置；多实例化需 owner 列（第 4 周）。
+4. **scanner 的补投写库用 `TransactionTemplate` 逐任务提交**，而非整批一个事务：单条失败不牵连其余任务。
+5. **`submit` 标注 `@Transactional(noRollbackFor = DuplicateKeyException.class)`**：方案 B 下重复提交全部走异常流，catch 分支需要在同一事务里复查（MySQL 唯一键冲突不中止事务，但 Spring 默认会标记 rollback-only）。
+6. **幽灵消息注释已更正**：原注释写"投流成功而写库失败"，在 Outbox 设计下该因果不成立（事件与任务同事务，事件存在 ⇒ 任务存在），注释改为防御性场景说明。
 
 ## 8. 尚未掌握 / 后续展开
 
@@ -186,7 +233,7 @@ Worker：读库分支 → claim(守卫+退避条件) → 处理器执行 → mar
 - PEL 重投递可控化（XAUTOCLAIM）与租约监管者——第 4 周
 - dispatch_count 无上限增长（投流失败循环）的封顶——第 4 周压测后定
 - 流裁剪（XTRIM MAXLEN/MINID，避开未投递消息）——部署期课题
-- submit 的 A/B/C 表达修正仍待拍板（方案 B 可顺带解决 SELECT 性能问题）
+- submit 的 A/B/C 表达修正：**已定方案 B**（2026-12-30，见 docs/01 第 9.3 节）
 
 ## 9. 实现排期（模式 C：一次一个模块）
 
@@ -204,3 +251,7 @@ Worker：读库分支 → claim(守卫+退避条件) → 处理器执行 → mar
 ## 进展日志
 
 - 2026-12-30：第 3 周设计定稿（Outbox + 路 B 重试 + 降级 (c) + 双计数器退避）。定稿过程中修正一处整合错误：next_execute_time 单字段双闸冲突 → last_dispatch_at/dispatch_count 与 next_execute_time 分工。实现排期 M1–M6 待启动。
+- 2026-12-30：**3-M1 至 3-M5 代码实现完成**（持久层 / submit Outbox 化 / relay / scanner+BackoffUtil / Worker 失败分支与降级 c）。
+- 2026-12-30：执行既有库迁移（`sql/V3__week3_outbox.sql`）→ **全量测试 31/31 通过**（真实 MySQL + 虚拟机 Redis，修复后连跑两次稳定）。测试中发现并修复一个真实缺陷：MySQL `DATETIME` 写入带小数秒会四舍五入到下一秒，导致 `next_execute_time <= NOW()` 闸门偶发拒绝刚提交的任务；修法是提交路径留 NULL = 立即可执行。
+- 2026-12-30：端到端与故障注入验证 4 项通过（Outbox 完整链路、历史滞留自动止血、降级 c 转 DEAD、relay 崩溃窗口重复转发被消化）。**未完成 2 项**：重试→死信端到端（验证时 Redis 掉线、应用 fail-fast 未启动）、Redis 运行中掉线时提交不丢。
+- 2026-12-30：submit 幂等表达**拍板方案 B**（去掉 SELECT 快速路径），已实现并通过测试。

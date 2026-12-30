@@ -40,8 +40,14 @@ public class Task {
     /** 重试阈值，达到后进入 DEAD */
     private Integer maxRetries;
 
-    /** 下次可执行时间（退避调度靠它） */
+    /** 下次可执行时间（执行侧退避调度靠它） */
     private LocalDateTime nextExecuteTime;
+
+    /** 投流次数：scanner 每次重投 +1，驱动投流侧退避（第 3 周） */
+    private Integer dispatchCount;
+
+    /** 上次投流时间：scanner 的冷却闸（第 3 周） */
+    private LocalDateTime lastDispatchAt;
 
     /** 最后一次错误信息（死信排查用） */
     private String lastError;

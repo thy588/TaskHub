@@ -18,6 +18,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
@@ -55,6 +56,8 @@ class StreamMessageProcessorTest {
         t.setId(id);
         t.setTaskType(type);
         t.setStatus(TaskStatus.WAITING);
+        t.setRetryCount(0);
+        t.setMaxRetries(3);
         return t;
     }
 
@@ -104,19 +107,20 @@ class StreamMessageProcessorTest {
         verify(handler, never()).execute(any());
     }
 
-    /** 未注册类型（降级 a）：claim 成功 → 释放 claim 回 WAITING → 不执行，ack */
+    /** 未注册类型（降级 c）：claim 成功 → 守卫提交 DEAD → 不执行，ack */
     @Test
-    void unregisteredTypeIsDegradedAndAcked() {
+    void unregisteredTypeIsMarkedDeadAndAcked() {
         Task t = waitingTask(5L, "sms");
         when(taskMapper.selectById(5L)).thenReturn(t);
         when(taskMapper.claim(eq(5L), eq(WORKER_ID), any())).thenReturn(1);
-        when(taskMapper.releaseClaim(eq(5L), eq(WORKER_ID))).thenReturn(1);
+        when(taskMapper.markDead(eq(5L), eq(WORKER_ID), anyString())).thenReturn(1);
         when(handlerRegistry.getHandler("sms")).thenReturn(null);
 
         assertTrue(processor.process(recordOf(5L), WORKER_ID));
 
         verify(handlerRegistry).getHandler("sms");
-        verify(taskMapper).releaseClaim(eq(5L), eq(WORKER_ID));
+        verify(taskMapper).markDead(eq(5L), eq(WORKER_ID), anyString());
+        verify(taskMapper, never()).releaseClaim(anyLong(), anyString());
         verify(handler, never()).execute(any());
     }
 
@@ -136,18 +140,21 @@ class StreamMessageProcessorTest {
         verify(taskMapper).markSucceeded(eq(6L), eq(WORKER_ID), anyString());
     }
 
-    /** 执行抛异常：不 ack（false），不提交状态 */
+    /** 执行抛异常（路 B）：退避三元组回 WAITING + ack，不提交成功状态 */
     @Test
-    void executionExceptionLeavesMessagePending() {
+    void executionExceptionBacksOffAndAcks() {
         Task t = waitingTask(7L, "send-email");
         when(taskMapper.selectById(7L)).thenReturn(t);
         when(taskMapper.claim(eq(7L), eq(WORKER_ID), any())).thenReturn(1);
         when(handlerRegistry.getHandler("send-email")).thenReturn(handler);
         when(handler.execute(t)).thenThrow(new RuntimeException("邮件接口挂了"));
+        when(taskMapper.markFailedRetry(eq(7L), eq(WORKER_ID), any(), anyString())).thenReturn(1);
 
-        assertFalse(processor.process(recordOf(7L), WORKER_ID));
+        assertTrue(processor.process(recordOf(7L), WORKER_ID));
 
+        verify(taskMapper).markFailedRetry(eq(7L), eq(WORKER_ID), any(), anyString());
         verify(taskMapper, never()).markSucceeded(any(), anyString(), any());
+        verify(taskMapper, never()).markDead(anyLong(), anyString(), anyString());
     }
 
     /** 守卫提交失败（所有权丢失）：不 ack */

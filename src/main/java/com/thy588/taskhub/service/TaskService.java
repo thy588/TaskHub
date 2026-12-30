@@ -1,53 +1,55 @@
 package com.thy588.taskhub.service;
 
+import com.thy588.taskhub.domain.OutboxEvent;
+import com.thy588.taskhub.domain.OutboxEventStatus;
 import com.thy588.taskhub.domain.Task;
 import com.thy588.taskhub.domain.TaskStatus;
+import com.thy588.taskhub.mapper.OutboxEventMapper;
 import com.thy588.taskhub.mapper.TaskMapper;
-import com.thy588.taskhub.redis.StreamDispatcher;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-
-import java.time.LocalDateTime;
 
 /**
  * 任务服务。
  *
  * <p>第 1 周范围：幂等提交 + 查询 + 受守卫的状态转换。
- * 第 2 周范围：提交链路增加双写第二步——入库成功后写 Redis Stream（先库后流）。
+ * <p>第 2 周范围：提交链路双写第二步——入库成功后写 Redis Stream（先库后流）。
+ * <p>第 3 周范围：Outbox 化——提交改为"同库双行事务"（task + outbox_event），
+ * XADD 从提交路径移除，唯一作者变为 relay（docs/04 第 4.2 节）。
  */
 @Service
 public class TaskService {
 
     private final TaskMapper taskMapper;
-    private final StreamDispatcher streamDispatcher;
+    private final OutboxEventMapper outboxEventMapper;
 
-    public TaskService(TaskMapper taskMapper, StreamDispatcher streamDispatcher) {
+    public TaskService(TaskMapper taskMapper, OutboxEventMapper outboxEventMapper) {
         this.taskMapper = taskMapper;
-        this.streamDispatcher = streamDispatcher;
+        this.outboxEventMapper = outboxEventMapper;
     }
 
     /**
      * 提交任务（幂等）。
      *
-     * <p>幂等三重保障：
-     * 1. 先按幂等键查询，命中则直接返回原任务（重复提交不产生新任务，也不重复写流）；
-     * 2. 未命中则插入新任务，初始状态 WAITING；
-     * 3. 并发场景下"查询"与"插入"之间可能撞上唯一索引，
-     *    捕获 DuplicateKeyException 后复查并返回对方创建的任务。
+     * <p>幂等保障（方案 B，2026-12-30 学员拍板，见 docs/01 第 9.3 节）：
+     * 1. 直接 INSERT，唯一索引 uk_idempotency 是**唯一**的保障；
+     * 2. 撞唯一索引时捕获 DuplicateKeyException，复查并返回已存在的任务；
+     * 3. 不再有"先 SELECT 的快速路径"——它不是保障，只是多一次 IO。
      *
-     * <p>双写顺序：先库后流。insert 是单语句原子提交，本方法不再声明 @Transactional——
-     * 若声明事务，XADD 会发生在库提交之前，违反先库后流。
-     * 已知窗口：库已提交、流写入失败 → 任务滞留 WAITING（第 3 周 Outbox 关闭）。
+     * <p>为什么第 3 周可以放心选 B：事件行写在 INSERT 之后，
+     * 重复提交在 catch 分支就返回，**不会写第二条事件**（多一条事件 = 多一次转发）。
+     *
+     * <p>第 3 周的 Outbox 化（与第 2 周"去掉事务"恰好相反）：
+     * 事务回归，因为现在两个写操作**都是 MySQL**，同库本地事务管得住——
+     * 任务行与事件行同生共死，"该被分发"的意图永不丢失。
+     * XADD 交给 relay 异步转发：转发失败可重试，转发重复由下游幂等消化。
+     *
+     * <p>事务边界的注意点：MySQL 的唯一键冲突不会中止事务，但 Spring 默认会把事务标记为
+     * rollback-only，因此用 noRollbackFor 放行该异常，让 catch 分支能在同一事务里复查。
      */
+    @Transactional(noRollbackFor = DuplicateKeyException.class)
     public Task submit(String idempotencyKey, String taskType, String payload) {
-        //根据幂等键进行查库操作，检查是否已有任务
-        //这里的查库操作会有并发性能问题，大量请求都去执行大量的io操作，性能肯定很差
-        Task existing = taskMapper.selectByIdempotencyKey(idempotencyKey);
-        if (existing != null) {
-            return existing;
-        }
-
         Task task = new Task();
         task.setIdempotencyKey(idempotencyKey);
         task.setTaskType(taskType);
@@ -55,20 +57,32 @@ public class TaskService {
         task.setStatus(TaskStatus.WAITING);
         task.setRetryCount(0);
         task.setMaxRetries(3);
-        task.setNextExecuteTime(LocalDateTime.now());
+        // next_execute_time 故意留 NULL = "立即可执行"。
+        // 不写应用当前时间的原因（3-M1 集成测试实测发现）：列类型是 DATETIME（无小数秒），
+        // MySQL 写入带小数秒的值会四舍五入——17:46:27.700 会被存成 17:46:28，
+        // 于是 claim 的 next_execute_time <= NOW() 闸门在约半秒内不成立，
+        // 任务刚提交就可能领不到（靠 scanner 自愈，但白跑一轮）。
+        // NULL 由 claim / selectDueWaiting 的 IS NULL 分支处理，不依赖任何时钟。
 
         try {
             taskMapper.insert(task);
         } catch (DuplicateKeyException e) {
-            // 并发兜底：另一个请求已抢先插入同一个幂等键
+            // 幂等兜底：重复提交（含并发）撞唯一索引——复查并返回已存在的任务，不写事件
             Task created = taskMapper.selectByIdempotencyKey(idempotencyKey);
             if (created == null) {
                 throw e; // 理论上不会发生，保守地向外抛
             }
             return created;
         }
-        // 双写第二步：入库已提交，写分发流（消息体只含任务 ID）
-        streamDispatcher.dispatch(task.getId());
+
+        // Outbox 第二写：分发意图与任务行在同一个本地事务里固化。
+        // payload 自包含（流消息体只含 taskId 引用），relay 转发时零额外查询。
+        OutboxEvent event = new OutboxEvent();
+        event.setTaskId(task.getId());
+        event.setStatus(OutboxEventStatus.PENDING);
+        event.setPayload("{\"taskId\":" + task.getId() + "}");
+        outboxEventMapper.insert(event);
+
         return task;
     }
 

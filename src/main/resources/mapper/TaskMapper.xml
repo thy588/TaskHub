@@ -17,6 +17,8 @@
         <result property="retryCount" column="retry_count"/>
         <result property="maxRetries" column="max_retries"/>
         <result property="nextExecuteTime" column="next_execute_time"/>
+        <result property="dispatchCount" column="dispatch_count"/>
+        <result property="lastDispatchAt" column="last_dispatch_at"/>
         <result property="lastError" column="last_error"/>
         <result property="result" column="result"/>
         <result property="createdAt" column="created_at"/>
@@ -48,11 +50,15 @@
         WHERE id = #{id} AND status = #{fromStatus}
     </update>
 
-    <!-- claim：原子抢占，同时写持有者与租约截止时间 -->
+    <!--
+        claim：原子抢占，同时写持有者与租约截止时间。
+        第 3 周追加 next_execute_time <= NOW()：执行侧退避的兜底闸门——
+        消息早到但退避期未满时领取失败（影响行数 0），由 scanner 到期后重投。
+    -->
     <update id="claim">
         UPDATE task
         SET status = 'PROCESSING', owner = #{owner}, lease_deadline = #{leaseDeadline}, updated_at = NOW()
-        WHERE id = #{id} AND status = 'WAITING'
+        WHERE id = #{id} AND status = 'WAITING' AND (next_execute_time IS NULL OR next_execute_time &lt;= NOW())
     </update>
 
     <!-- 守卫提交成功：验证 id + 持有者 + 状态，所有权丢失则结果作废 -->
@@ -67,6 +73,49 @@
         UPDATE task
         SET status = 'WAITING', owner = NULL, lease_deadline = NULL, updated_at = NOW()
         WHERE id = #{id} AND owner = #{owner} AND status = 'PROCESSING'
+    </update>
+
+    <!--
+        守卫提交"执行失败、可重试"（路 B）：退避三元组一次写齐。
+        retry_count+1 / next_execute_time=退避时刻 / 清 owner 与租约 / 回 WAITING。
+        守卫仍验证 id + owner + status：所有权中途丢失则影响行数 0，调用方不得 ack。
+    -->
+    <update id="markFailedRetry">
+        UPDATE task
+        SET status = 'WAITING',
+            retry_count = retry_count + 1,
+            next_execute_time = #{nextExecuteTime},
+            last_error = #{lastError},
+            owner = NULL,
+            lease_deadline = NULL,
+            updated_at = NOW()
+        WHERE id = #{id} AND owner = #{owner} AND status = 'PROCESSING'
+    </update>
+
+    <!-- 守卫提交死信：PROCESSING → DEAD，保留现场 last_error（重试耗尽 / 降级 c） -->
+    <update id="markDead">
+        UPDATE task
+        SET status = 'DEAD', last_error = #{lastError}, updated_at = NOW()
+        WHERE id = #{id} AND owner = #{owner} AND status = 'PROCESSING'
+    </update>
+
+    <!--
+        scanner 到期扫描：WAITING 且已到执行时间。
+        冷却与防风暴过滤在 Java 侧做（退避带随机抖动，不适合下推 SQL）。
+        idx_dispatch (status, next_execute_time) 覆盖此查询。
+    -->
+    <select id="selectDueWaiting" resultMap="taskMap">
+        SELECT * FROM task
+        WHERE status = 'WAITING' AND (next_execute_time IS NULL OR next_execute_time &lt;= NOW())
+        ORDER BY next_execute_time
+        LIMIT #{limit}
+    </select>
+
+    <!-- scanner 补投的投流元数据：与执行侧 retry_count/next_execute_time 严格分工 -->
+    <update id="updateDispatchMeta">
+        UPDATE task
+        SET dispatch_count = dispatch_count + 1, last_dispatch_at = NOW(), updated_at = NOW()
+        WHERE id = #{id}
     </update>
 
 </mapper>

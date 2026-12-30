@@ -6,6 +6,7 @@ import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 
 import java.time.LocalDateTime;
+import java.util.List;
 
 /**
  * 任务持久层。
@@ -46,6 +47,9 @@ public interface TaskMapper {
      *
      * <p>WAITING → PROCESSING，同时写入持有者 owner 与租约截止时间 lease_deadline。
      * WHERE 带 status='WAITING' 守卫：并发领取时只有一人胜出（影响行数 1）。
+     *
+     * <p>第 3 周追加退避条件 next_execute_time &lt;= NOW()：即使消息早到了，
+     * 未到执行退避时间的任务也抢不到（影响行数 0）——退避的兜底闸门。
      */
     int claim(@Param("id") Long id,
               @Param("owner") String owner,
@@ -67,4 +71,42 @@ public interface TaskMapper {
      * 待后续版本部署了新处理器后可被正常消费。
      */
     int releaseClaim(@Param("id") Long id, @Param("owner") String owner);
+
+    /**
+     * 守卫提交"执行失败、可重试"：PROCESSING → WAITING（路 B，见 docs/04 第 4.5 节）。
+     *
+     * <p>退避三元组一次写齐：retry_count+1、next_execute_time=退避后的时刻、
+     * 清 owner 与租约（放弃持有，回到可领取池）。缺任何一项任务都会变成"僵尸"。
+     *
+     * @param nextExecuteTime 退避后的下次可执行时间（执行侧退避只写这里）
+     * @param lastError       本次失败原因（可观测）
+     * @return 1=提交成功；0=所有权已丢失（调用方不得 ack）
+     */
+    int markFailedRetry(@Param("id") Long id,
+                        @Param("owner") String owner,
+                        @Param("nextExecuteTime") LocalDateTime nextExecuteTime,
+                        @Param("lastError") String lastError);
+
+    /**
+     * 守卫提交死信：PROCESSING → DEAD，写入现场 last_error。
+     * 用于重试耗尽与降级 (c)（未注册处理器类型）。
+     *
+     * @return 1=提交成功；0=所有权已丢失
+     */
+    int markDead(@Param("id") Long id,
+                 @Param("owner") String owner,
+                 @Param("lastError") String lastError);
+
+    /**
+     * scanner 的到期扫描：WAITING 且已到执行时间的任务。
+     * 冷却（last_dispatch_at + dispatch_count）与防风暴（活跃事件）在 Java 侧过滤，
+     * 因为退避带随机抖动，不适合下推到 SQL。
+     */
+    List<Task> selectDueWaiting(@Param("limit") int limit);
+
+    /**
+     * scanner 补投时更新投流元数据：dispatch_count+1、last_dispatch_at=NOW()。
+     * 与执行侧 retry_count/next_execute_time 严格分工（docs/04 第 5 节定稿修正）。
+     */
+    int updateDispatchMeta(@Param("id") Long id);
 }
