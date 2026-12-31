@@ -12,9 +12,8 @@ import org.springframework.stereotype.Component;
 import java.util.Map;
 
 /**
- * 分发器：把一条 Outbox 事件的 payload 写入 Redis Stream（XADD）。
- *
- * <p>第 3 周起，本类是全系统 XADD 的**唯一作者**（docs/04 第 4.3 节）：
+ * 分发器：把一条 Outbox 事件的 payload 写入 Redis Stream（XADD）
+
  * 提交路径不再直接写流，改为在同一个本地事务里写 outbox_event，
  * 由 relay 异步转发；scanner 的补救也只写事件，不直写流。
  *

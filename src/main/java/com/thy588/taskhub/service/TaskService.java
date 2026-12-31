@@ -15,8 +15,7 @@ import org.springframework.transaction.annotation.Transactional;
  *
  * <p>第 1 周范围：幂等提交 + 查询 + 受守卫的状态转换。
  * <p>第 2 周范围：提交链路双写第二步——入库成功后写 Redis Stream（先库后流）。
- * <p>第 3 周范围：Outbox 化——提交改为"同库双行事务"（task + outbox_event），
- * XADD 从提交路径移除，唯一作者变为 relay（docs/04 第 4.2 节）。
+ * <p>第 3 周范围：Outbox 化——提交改为"同库双行事务"（task + outbox_event）
  */
 @Service
 public class TaskService {
@@ -32,13 +31,10 @@ public class TaskService {
     /**
      * 提交任务（幂等）。
      *
-     * <p>幂等保障（方案 B，2026-12-30 学员拍板，见 docs/01 第 9.3 节）：
+     * <p>幂等保障：
      * 1. 直接 INSERT，唯一索引 uk_idempotency 是**唯一**的保障；
      * 2. 撞唯一索引时捕获 DuplicateKeyException，复查并返回已存在的任务；
      * 3. 不再有"先 SELECT 的快速路径"——它不是保障，只是多一次 IO。
-     *
-     * <p>为什么第 3 周可以放心选 B：事件行写在 INSERT 之后，
-     * 重复提交在 catch 分支就返回，**不会写第二条事件**（多一条事件 = 多一次转发）。
      *
      * <p>第 3 周的 Outbox 化（与第 2 周"去掉事务"恰好相反）：
      * 事务回归，因为现在两个写操作**都是 MySQL**，同库本地事务管得住——
@@ -48,6 +44,7 @@ public class TaskService {
      * <p>事务边界的注意点：MySQL 的唯一键冲突不会中止事务，但 Spring 默认会把事务标记为
      * rollback-only，因此用 noRollbackFor 放行该异常，让 catch 分支能在同一事务里复查。
      */
+    //这里的幂等键是怎么实现的，谁来实现，有没有可能任务类型和任务内容都相同，但是幂等键不同，导致本来应该执行一次的任务被执行多次
     @Transactional(noRollbackFor = DuplicateKeyException.class)
     public Task submit(String idempotencyKey, String taskType, String payload) {
         Task task = new Task();
@@ -56,6 +53,7 @@ public class TaskService {
         task.setPayload(payload);
         task.setStatus(TaskStatus.WAITING);
         task.setRetryCount(0);
+        //这里的最大重试次数可以考虑抽离出来
         task.setMaxRetries(3);
         // next_execute_time 故意留 NULL = "立即可执行"。
         // 不写应用当前时间的原因（3-M1 集成测试实测发现）：列类型是 DATETIME（无小数秒），
@@ -63,6 +61,7 @@ public class TaskService {
         // 于是 claim 的 next_execute_time <= NOW() 闸门在约半秒内不成立，
         // 任务刚提交就可能领不到（靠 scanner 自愈，但白跑一轮）。
         // NULL 由 claim / selectDueWaiting 的 IS NULL 分支处理，不依赖任何时钟。
+        //所以这个问题是怎么处理解决的
 
         try {
             taskMapper.insert(task);

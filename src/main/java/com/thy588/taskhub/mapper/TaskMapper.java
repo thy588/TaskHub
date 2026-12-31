@@ -50,10 +50,13 @@ public interface TaskMapper {
      *
      * <p>第 3 周追加退避条件 next_execute_time &lt;= NOW()：即使消息早到了，
      * 未到执行退避时间的任务也抢不到（影响行数 0）——退避的兜底闸门。
+     *
+     * <p>第 4 周：租约截止时间由数据库时钟计算（DATE_ADD(NOW(), INTERVAL leaseSeconds SECOND)），
+     * 与租约监管者的回收条件 NOW() 同源，不依赖应用与数据库的时钟一致。
      */
     int claim(@Param("id") Long id,
               @Param("owner") String owner,
-              @Param("leaseDeadline") LocalDateTime leaseDeadline);
+              @Param("leaseSeconds") int leaseSeconds);
 
     /**
      * 守卫提交执行成功：PROCESSING → SUCCEEDED，写入执行结果。
@@ -101,12 +104,47 @@ public interface TaskMapper {
      * scanner 的到期扫描：WAITING 且已到执行时间的任务。
      * 冷却（last_dispatch_at + dispatch_count）与防风暴（活跃事件）在 Java 侧过滤，
      * 因为退避带随机抖动，不适合下推到 SQL。
+     *
+     * <p>第 4 周封顶：dispatch_count &lt; maxDispatch 才返回——达到封顶的任务停止自动补投，
+     * 防止"无消费者"场景下事件表与流被无限灌入。
      */
-    List<Task> selectDueWaiting(@Param("limit") int limit);
+    List<Task> selectDueWaiting(@Param("limit") int limit, @Param("maxDispatch") int maxDispatch);
 
     /**
      * scanner 补投时更新投流元数据：dispatch_count+1、last_dispatch_at=NOW()。
      * 与执行侧 retry_count/next_execute_time 严格分工（docs/04 第 5 节定稿修正）。
      */
     int updateDispatchMeta(@Param("id") Long id);
+
+    // ---------- 第 4 周：租约回收（LeaseReclaimer） ----------
+
+    /**
+     * 租约监管者的到期扫描：PROCESSING 且 lease_deadline &lt; NOW() 的任务。
+     * lease_deadline 为 NULL 的 PROCESSING 行不回收（claim 必写租约，NULL 只可能是脏数据）。
+     */
+    List<Task> selectExpiredProcessing(@Param("limit") int limit);
+
+    /**
+     * 租约过期回收——可重试：清所有权 + retry_count+1 + 执行侧退避 + 回 WAITING，等 scanner 重投。
+     * 崩溃型失败同样消耗重试预算，避免"反复崩溃却 retry_count 不涨"的循环。
+     *
+     * <p>守卫：id + owner + status='PROCESSING' + lease_deadline &lt; NOW()。
+     * 若持有者在扫描与回收之间抢先提交了 SUCCEEDED，影响行数 0，回收失败（结果优先）。
+     *
+     * @param nextExecuteTime 回收后的执行侧退避时刻
+     * @param lastError       回收现场（原持有者、第几次尝试）
+     * @return 1=回收成功；0=守卫失败（状态已变/所有权已变/租约已续期）
+     */
+    int markReclaimedRetry(@Param("id") Long id,
+                           @Param("owner") String owner,
+                           @Param("nextExecuteTime") LocalDateTime nextExecuteTime,
+                           @Param("lastError") String lastError);
+
+    /**
+     * 租约过期回收——重试耗尽：PROCESSING → DEAD，保留现场（owner/lease_deadline 不清，last_error 记原因）。
+     * 守卫同 {@link #markReclaimedRetry}。
+     */
+    int markReclaimedDead(@Param("id") Long id,
+                          @Param("owner") String owner,
+                          @Param("lastError") String lastError);
 }

@@ -18,6 +18,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -77,7 +78,7 @@ class StreamMessageProcessorTest {
 
         assertTrue(processor.process(recordOf(2L), WORKER_ID));
 
-        verify(taskMapper, never()).claim(any(), anyString(), any());
+        verify(taskMapper, never()).claim(any(), anyString(), anyInt());
         verify(handlerRegistry, never()).getHandler(anyString());
     }
 
@@ -90,7 +91,7 @@ class StreamMessageProcessorTest {
         when(taskMapper.selectById(3L)).thenReturn(t);
 
         assertTrue(processor.process(recordOf(3L), WORKER_ID));
-        verify(taskMapper, never()).claim(any(), anyString(), any());
+        verify(taskMapper, never()).claim(any(), anyString(), anyInt());
     }
 
     /** WAITING 但 claim 未胜出：ack+跳过，不执行 */
@@ -98,11 +99,11 @@ class StreamMessageProcessorTest {
     void claimLostIsAckedWithoutExecution() {
         Task t = waitingTask(4L, "send-email");
         when(taskMapper.selectById(4L)).thenReturn(t);
-        when(taskMapper.claim(eq(4L), eq(WORKER_ID), any())).thenReturn(0);
+        when(taskMapper.claim(eq(4L), eq(WORKER_ID), anyInt())).thenReturn(0);
 
         assertTrue(processor.process(recordOf(4L), WORKER_ID));
 
-        verify(taskMapper).claim(eq(4L), eq(WORKER_ID), any());
+        verify(taskMapper).claim(eq(4L), eq(WORKER_ID), anyInt());
         verify(handlerRegistry, never()).getHandler(anyString());
         verify(handler, never()).execute(any());
     }
@@ -112,7 +113,7 @@ class StreamMessageProcessorTest {
     void unregisteredTypeIsMarkedDeadAndAcked() {
         Task t = waitingTask(5L, "sms");
         when(taskMapper.selectById(5L)).thenReturn(t);
-        when(taskMapper.claim(eq(5L), eq(WORKER_ID), any())).thenReturn(1);
+        when(taskMapper.claim(eq(5L), eq(WORKER_ID), anyInt())).thenReturn(1);
         when(taskMapper.markDead(eq(5L), eq(WORKER_ID), anyString())).thenReturn(1);
         when(handlerRegistry.getHandler("sms")).thenReturn(null);
 
@@ -129,7 +130,7 @@ class StreamMessageProcessorTest {
     void waitingTaskIsClaimedExecutedCommittedAndAcked() {
         Task t = waitingTask(6L, "send-email");
         when(taskMapper.selectById(6L)).thenReturn(t);
-        when(taskMapper.claim(eq(6L), eq(WORKER_ID), any())).thenReturn(1);
+        when(taskMapper.claim(eq(6L), eq(WORKER_ID), anyInt())).thenReturn(1);
         when(handlerRegistry.getHandler("send-email")).thenReturn(handler);
         when(handler.execute(t)).thenReturn("email sent (demo)");
         when(taskMapper.markSucceeded(eq(6L), eq(WORKER_ID), eq("email sent (demo)"))).thenReturn(1);
@@ -145,7 +146,7 @@ class StreamMessageProcessorTest {
     void executionExceptionBacksOffAndAcks() {
         Task t = waitingTask(7L, "send-email");
         when(taskMapper.selectById(7L)).thenReturn(t);
-        when(taskMapper.claim(eq(7L), eq(WORKER_ID), any())).thenReturn(1);
+        when(taskMapper.claim(eq(7L), eq(WORKER_ID), anyInt())).thenReturn(1);
         when(handlerRegistry.getHandler("send-email")).thenReturn(handler);
         when(handler.execute(t)).thenThrow(new RuntimeException("邮件接口挂了"));
         when(taskMapper.markFailedRetry(eq(7L), eq(WORKER_ID), any(), anyString())).thenReturn(1);
@@ -162,7 +163,7 @@ class StreamMessageProcessorTest {
     void commitGuardFailureLeavesMessagePending() {
         Task t = waitingTask(8L, "send-email");
         when(taskMapper.selectById(8L)).thenReturn(t);
-        when(taskMapper.claim(eq(8L), eq(WORKER_ID), any())).thenReturn(1);
+        when(taskMapper.claim(eq(8L), eq(WORKER_ID), anyInt())).thenReturn(1);
         when(handlerRegistry.getHandler("send-email")).thenReturn(handler);
         when(handler.execute(t)).thenReturn("ok");
         when(taskMapper.markSucceeded(eq(8L), eq(WORKER_ID), anyString())).thenReturn(0);

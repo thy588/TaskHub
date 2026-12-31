@@ -23,6 +23,21 @@ mybatis:
     # 数据库下划线字段名自动映射到 Java 驼峰属性
     map-underscore-to-camel-case: true
 
+taskhub:
+  worker:
+    # 第 4 周：消费线程数（每个线程是消费者组内独立的消费者名，同组竞争）；部署上也可多实例
+    threads: ${WORKER_THREADS:1}
+    # 第 4 周：单次 XREADGROUP 批量拉取条数
+    batch-size: 10
+    # 第 4 周：XAUTOCLAIM 闲置阈值（秒）——必须大于正常执行耗时，且与租约（30s）量级对齐
+    pending-min-idle-seconds: 60
+  relay:
+    # 第 4 周：SENDING 租约（秒）——超时未标 SENT 的事件被其他 relay 实例接管重发
+    lease-seconds: 60
+  scanner:
+    # 第 4 周：单任务补投封顶——达到后停止自动补投，留在 WAITING 供排查
+    max-dispatch-count: 20
+
 logging:
   level:
     com.thy588.taskhub: debug

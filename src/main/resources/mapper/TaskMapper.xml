@@ -54,10 +54,15 @@
         claim：原子抢占，同时写持有者与租约截止时间。
         第 3 周追加 next_execute_time <= NOW()：执行侧退避的兜底闸门——
         消息早到但退避期未满时领取失败（影响行数 0），由 scanner 到期后重投。
+        第 4 周：租约截止时间改由数据库时钟计算（DATE_ADD(NOW(), ...)），
+        与监管者回收条件的 NOW() 同源，消除应用与数据库时钟偏差（第 3 周 DATETIME 舍入的同类教训）。
     -->
     <update id="claim">
         UPDATE task
-        SET status = 'PROCESSING', owner = #{owner}, lease_deadline = #{leaseDeadline}, updated_at = NOW()
+        SET status = 'PROCESSING',
+            owner = #{owner},
+            lease_deadline = DATE_ADD(NOW(), INTERVAL #{leaseSeconds} SECOND),
+            updated_at = NOW()
         WHERE id = #{id} AND status = 'WAITING' AND (next_execute_time IS NULL OR next_execute_time &lt;= NOW())
     </update>
 
@@ -76,7 +81,7 @@
     </update>
 
     <!--
-        守卫提交"执行失败、可重试"（路 B）：退避三元组一次写齐。
+        守卫提交"执行失败、可重试"：退避三元组一次写齐。
         retry_count+1 / next_execute_time=退避时刻 / 清 owner 与租约 / 回 WAITING。
         守卫仍验证 id + owner + status：所有权中途丢失则影响行数 0，调用方不得 ack。
     -->
@@ -100,13 +105,16 @@
     </update>
 
     <!--
-        scanner 到期扫描：WAITING 且已到执行时间。
+        scanner 到期扫描：WAITING 且已到执行时间，且投流次数未达封顶。
         冷却与防风暴过滤在 Java 侧做（退避带随机抖动，不适合下推 SQL）。
         idx_dispatch (status, next_execute_time) 覆盖此查询。
+        第 4 周：dispatch_count < maxDispatch 封顶——达到封顶的任务停止自动补投（留在 WAITING 供人工/告警排查），
+        防止"无消费者"场景下事件表与流被无限灌入。
     -->
     <select id="selectDueWaiting" resultMap="taskMap">
         SELECT * FROM task
         WHERE status = 'WAITING' AND (next_execute_time IS NULL OR next_execute_time &lt;= NOW())
+          AND dispatch_count &lt; #{maxDispatch}
         ORDER BY next_execute_time
         LIMIT #{limit}
     </select>
@@ -116,6 +124,52 @@
         UPDATE task
         SET dispatch_count = dispatch_count + 1, last_dispatch_at = NOW(), updated_at = NOW()
         WHERE id = #{id}
+    </update>
+
+    <!-- ========== 第 4 周：租约回收（LeaseReclaimer） ========== -->
+
+    <!--
+        租约监管者的到期扫描：PROCESSING 且租约已过期（lease_deadline < NOW()）。
+        lease_deadline 为 NULL 的 PROCESSING 行不回收（本系统 claim 必写租约，NULL 只可能是脏数据）。
+        idx_lease (status, lease_deadline) 覆盖此查询。
+    -->
+    <select id="selectExpiredProcessing" resultMap="taskMap">
+        SELECT * FROM task
+        WHERE status = 'PROCESSING'
+          AND lease_deadline IS NOT NULL
+          AND lease_deadline &lt; NOW()
+        ORDER BY lease_deadline
+        LIMIT #{limit}
+    </select>
+
+    <!--
+        租约过期回收——可重试：退避三元组 + 清空所有权，任务回到 WAITING 等 scanner 重投。
+        retry_count+1：崩溃型失败同样消耗重试预算（否则"反复崩溃"会形成不计数的热循环）。
+        守卫：id + owner + status='PROCESSING' + lease_deadline < NOW()——
+        若持有者在扫描与回收之间抢先提交了 SUCCEEDED（status 已变），本 UPDATE 影响 0 行，回收失败。
+    -->
+    <update id="markReclaimedRetry">
+        UPDATE task
+        SET status = 'WAITING',
+            retry_count = retry_count + 1,
+            next_execute_time = #{nextExecuteTime},
+            last_error = #{lastError},
+            owner = NULL,
+            lease_deadline = NULL,
+            updated_at = NOW()
+        WHERE id = #{id} AND owner = #{owner} AND status = 'PROCESSING'
+          AND lease_deadline IS NOT NULL AND lease_deadline &lt; NOW()
+    </update>
+
+    <!--
+        租约过期回收——重试耗尽：直接转 DEAD（保留现场：owner/lease_deadline 不清理，last_error 记原因）。
+        守卫同上：所有权/状态/租约过期任一变化都会使影响行数为 0。
+    -->
+    <update id="markReclaimedDead">
+        UPDATE task
+        SET status = 'DEAD', last_error = #{lastError}, updated_at = NOW()
+        WHERE id = #{id} AND owner = #{owner} AND status = 'PROCESSING'
+          AND lease_deadline IS NOT NULL AND lease_deadline &lt; NOW()
     </update>
 
 </mapper>

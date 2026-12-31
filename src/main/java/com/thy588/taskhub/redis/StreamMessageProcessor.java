@@ -14,9 +14,7 @@ import org.springframework.stereotype.Component;
 import java.time.LocalDateTime;
 
 /**
- * 流消息处理器：消费循环里的分支表逻辑（第 2 周模块 3b 核心，第 3 周接入失败重试与降级 c）。
- *
- * <p>设计依据：docs/02-redis-streams-dispatch.md 4.2 节、docs/04-week3-outbox-retry-deadletter.md 4.5/4.6 节。
+ * 流消息处理器：消费循环里的分支表逻辑
  *
  * <p>可靠性纪律：
  * 1. 所有状态判断以 MySQL 为唯一真相（流驱动、库决策）;
@@ -26,8 +24,8 @@ import java.time.LocalDateTime;
 @Component
 public class StreamMessageProcessor {
 
-    /** 租约时长（秒）：第 4 周监管者据此判断持有者是否失联 */
-    public static final long LEASE_SECONDS = 30;
+    /** 租约时长（秒）：第 4 周监管者据此判断持有者是否失联（claim 时由数据库时钟 NOW()+租约 写入） */
+    public static final int LEASE_SECONDS = 30;
 
     private static final Logger log = LoggerFactory.getLogger(StreamMessageProcessor.class);
 
@@ -78,11 +76,11 @@ public class StreamMessageProcessor {
             case WAITING:
                 return processWaiting(task, workerId);
             case PROCESSING:
-                // 本周简化规则：不执行、ack+跳过+日志。
-                // 已知边界：Worker 执行中崩溃 → 任务停留 PROCESSING，无人回收。
-                // 路 B 只覆盖"处理器抛异常"的失败；崩溃型失败要靠第 4 周的租约监管者（超时回收）。
-                log.info("[Worker] 任务 {} 处于 PROCESSING（持有者 {}），本周简化规则：ack+跳过",
-                        taskId, task.getOwner());
+                // 已在别的持有者手里：重复投递的消息 ack+跳过，不执行、不抢。
+                // 持有者若真的崩溃（租约到期），回收由 LeaseReclaimer 负责（任务行 → WAITING + 退避），
+                // 到期后 scanner 补投新事件——消息层的旧 PEL 记录同样会被 XAUTOCLAIM 清理/重投。
+                log.info("[Worker] 任务 {} 处于 PROCESSING（持有者 {}，租约截止 {}），ack+跳过",
+                        taskId, task.getOwner(), task.getLeaseDeadline());
                 return true;
             case SUCCEEDED:
             case DEAD:
@@ -97,9 +95,8 @@ public class StreamMessageProcessor {
 
     /** WAITING 分支：claim 抢占 → 路由处理器执行 → 守卫提交 */
     private boolean processWaiting(Task task, String workerId) {
-        //worker占有任务并处理的截止时间：当前时间加30秒
-        int claimRows = taskMapper.claim(task.getId(), workerId,
-                LocalDateTime.now().plusSeconds(LEASE_SECONDS));
+        // 原子抢占并写租约：租约截止时间由数据库时钟 NOW()+LEASE_SECONDS 计算（与监管者回收条件同源）
+        int claimRows = taskMapper.claim(task.getId(), workerId, LEASE_SECONDS);
         //原子操作，update语句会返回影响的行数，影响0行代表抢占失败
         if (claimRows == 0) {
             // 抢占失败：其他工位已领取，或任务未到执行退避时间（claim 守卫的 next_execute_time 条件）
@@ -127,7 +124,8 @@ public class StreamMessageProcessor {
         try {
             result = handler.execute(task);
         } catch (Exception e) {
-            // 业务执行失败（路 B，第 3 周）：退避三元组回 WAITING + ack，重试由 scanner 到期触发
+            // 业务执行失败，退避三元组：回 WAITING + ack，重试由 scanner 到期触发
+            //如果在执行任务的过程中是服务节点出问题，挂了，是否也会走这条路
             return handleExecutionFailure(task, workerId, e);
         }
 
@@ -144,7 +142,7 @@ public class StreamMessageProcessor {
     }
 
     /**
-     * 执行失败分支（路 B，docs/04 第 4.5 节）。
+     * 执行失败分支
      *
      * <p>为什么 ack：重试的触发器是 scanner（到期重投），不是 PEL 重投递——
      * 后者本周没有可控触发器（XAUTOCLAIM 是第 4 周）。ack 之后消息不再挂在本工位名下，
@@ -155,9 +153,11 @@ public class StreamMessageProcessor {
      * @return true=守卫提交成功，可以 ack；false=所有权已丢失，不得 ack
      */
     private boolean handleExecutionFailure(Task task, String workerId, Exception cause) {
+        //这一步为什么要判断是否为null，一开始创建任务的时候不就是设置好了固定数值，创建任务的时候也会出问题？
         int retryCount = task.getRetryCount() == null ? 0 : task.getRetryCount();
         int maxRetries = task.getMaxRetries() == null ? 0 : task.getMaxRetries();
         int newCount = retryCount + 1;
+
         String error = truncate(cause.toString());
 
         if (newCount >= maxRetries) {

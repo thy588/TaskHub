@@ -4,6 +4,7 @@
 --   uk_idempotency  唯一索引，重复提交的最后兜底
 --   idx_dispatch    服务领取查询 WHERE status='WAITING' AND next_execute_time<=NOW()
 --   dispatch_count / last_dispatch_at  第 3 周新增：scanner 投流退避与冷却（与执行侧 retry_count 分工）
+--   idx_lease       第 4 周新增：租约监管者扫描 PROCESSING 且 lease_deadline < NOW()
 
 CREATE TABLE IF NOT EXISTS task (
     id                BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
@@ -24,7 +25,8 @@ CREATE TABLE IF NOT EXISTS task (
     updated_at        DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
     UNIQUE KEY uk_idempotency (idempotency_key),
-    KEY idx_dispatch (status, next_execute_time)
+    KEY idx_dispatch (status, next_execute_time),
+    KEY idx_lease (status, lease_deadline)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='异步任务表';
 
 -- Outbox 事件表（第 3 周新增）
@@ -34,12 +36,16 @@ CREATE TABLE IF NOT EXISTS task (
 --   status 三态机 PENDING/SENDING/SENT：SENDING 表示"已抢到、结局未知"，让崩溃可见
 --   payload 自包含：relay 转发时零额外查询（快照语义）
 --   idx_outbox_scan 覆盖 relay 的扫描查询 WHERE status='PENDING' ORDER BY created_at
+--   第 4 周新增 owner / claimed_at：relay 多实例化——owner 区分"谁抢到的"，
+--   claimed_at 是 SENDING 的租约起点，超时未确认的 SENDING 可被其他 relay 实例接管
 
 CREATE TABLE IF NOT EXISTS outbox_event (
     id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
     task_id     BIGINT UNSIGNED NOT NULL COMMENT '关联任务（排查用，转发逻辑不依赖它）',
     status      VARCHAR(16)     NOT NULL COMMENT 'PENDING/SENDING/SENT',
     payload     TEXT            NOT NULL COMMENT '转发所需全部内容（提交时刻快照，如 {"taskId":23}）',
+    owner       VARCHAR(64)         NULL COMMENT '当前持有该事件的 relay 实例标识（第 4 周）',
+    claimed_at  DATETIME            NULL COMMENT '抢占时刻：SENDING 租约起点（第 4 周）',
     created_at  DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at  DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     last_error  VARCHAR(1024)      NULL COMMENT '转发失败原因',

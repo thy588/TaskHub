@@ -11,12 +11,14 @@
         <result property="taskId" column="task_id"/>
         <result property="status" column="status"/>
         <result property="payload" column="payload"/>
+        <result property="owner" column="owner"/>
+        <result property="claimedAt" column="claimed_at"/>
         <result property="lastError" column="last_error"/>
         <result property="createdAt" column="created_at"/>
         <result property="updatedAt" column="updated_at"/>
     </resultMap>
 
-    <!-- 事件出生状态固定 PENDING；主键回填到 event.id -->
+    <!-- 事件出生状态固定 PENDING；主键回填到 event.id；owner/claimed_at 出生为 NULL -->
     <insert id="insert" parameterType="com.thy588.taskhub.domain.OutboxEvent"
             useGeneratedKeys="true" keyProperty="id">
         INSERT INTO outbox_event (task_id, status, payload, last_error)
@@ -28,44 +30,52 @@
     </select>
 
     <!--
-        CAS 抢占：WHERE status='PENDING' 是守卫。
-        单条 UPDATE 原子，两个 relay 同时执行时不会都把同一条事件改成 SENDING。
+        CAS 抢占：WHERE status='PENDING' 是守卫，一次写入 owner 与 claimed_at（SENDING 租约起点）。
+        单条 UPDATE 原子，多个 relay 同时执行时不会都把同一条事件改成 SENDING。
         idx_outbox_scan (status, created_at) 覆盖排序扫描。
     -->
     <update id="claimPending">
         UPDATE outbox_event
-        SET status = 'SENDING', updated_at = NOW()
+        SET status = 'SENDING', owner = #{owner}, claimed_at = NOW(), updated_at = NOW()
         WHERE status = 'PENDING'
         ORDER BY created_at
         LIMIT #{limit}
     </update>
 
+    <!-- 只取回"本实例"抢到的事件：多实例下 SENDING 里可能混着别人的批次 -->
     <select id="selectSending" resultMap="outboxEventMap">
         SELECT * FROM outbox_event
-        WHERE status = 'SENDING'
+        WHERE status = 'SENDING' AND owner = #{owner}
         ORDER BY created_at
         LIMIT #{limit}
     </select>
 
-    <!-- 转发成功确认：SENDING → SENT -->
+    <!-- 转发成功确认：SENDING → SENT；owner 守卫——租约被接管后旧实例的确认作废 -->
     <update id="markSent">
         UPDATE outbox_event
         SET status = 'SENT', last_error = NULL, updated_at = NOW()
-        WHERE id = #{id} AND status = 'SENDING'
+        WHERE id = #{id} AND status = 'SENDING' AND owner = #{owner}
     </update>
 
-    <!-- 转发失败回退：SENDING → PENDING，保留失败原因供排查 -->
+    <!-- 转发失败回退：SENDING → PENDING，释放所有权、清租约起点，保留失败原因供排查 -->
     <update id="revertToPending">
         UPDATE outbox_event
-        SET status = 'PENDING', last_error = #{lastError}, updated_at = NOW()
-        WHERE id = #{id} AND status = 'SENDING'
+        SET status = 'PENDING', owner = NULL, claimed_at = NULL,
+            last_error = #{lastError}, updated_at = NOW()
+        WHERE id = #{id} AND status = 'SENDING' AND owner = #{owner}
     </update>
 
-    <!-- 启动恢复：孤儿 SENDING 一律视为"结局未知"，重置为 PENDING 重新转发 -->
-    <update id="resetOrphanSending">
+    <!--
+        回收过期 SENDING（relay 多实例崩溃恢复）：
+        claimed_at 早于 NOW()-leaseSeconds 的 SENDING 视为持有者已死，重置为 PENDING 重新转发。
+        claimed_at IS NULL 兼容迁移前的历史 SENDING 行（V4 迁移后这些行 owner/claimed_at 为空）。
+        owner 在回收后清空；原持有者若还活着，其 markSent/revertToPending 因 owner 守卫影响 0 行。
+    -->
+    <update id="resetStaleSending">
         UPDATE outbox_event
-        SET status = 'PENDING', updated_at = NOW()
+        SET status = 'PENDING', owner = NULL, claimed_at = NULL, updated_at = NOW()
         WHERE status = 'SENDING'
+          AND (claimed_at IS NULL OR claimed_at &lt; DATE_SUB(NOW(), INTERVAL #{leaseSeconds} SECOND))
     </update>
 
     <!-- scanner 防风暴过滤：已有活跃事件的任务不再补投 -->
