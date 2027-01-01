@@ -35,12 +35,14 @@ src/main/java/com/thy588/taskhub
 
 ## 运行
 
-1. MySQL 8.x，数据库 `taskhub`（`schema.sql` 已提供；Spring Boot 启动时自动执行建表）
+1. MySQL，数据库 `taskhub`（`schema.sql` 已提供；Spring Boot 启动时自动执行建表）
+   - 2027-01-01 起数据已迁移到虚拟机 MySQL（192.168.47.132:3306，5.7.44），应用默认连虚拟机（`MYSQL_HOST` 可覆盖，连本地旧库设 `MYSQL_HOST=127.0.0.1`）；迁移记录见 `docs/10-migration-to-vm-mysql.md`
    - 既有库需依次执行迁移：`sql/V3__week3_outbox.sql`、`sql/V4__week4_lease_and_relay_owner.sql`
 2. Redis ≥ 6.2（Streams/XAUTOCLAIM 需要；当前由虚拟机 Docker 容器提供：192.168.47.132:6379，无认证，--restart=always）
 3. 环境变量（密码不进仓库）：
-   - `MYSQL_PASSWORD` = 本地 MySQL 密码
-   - `REDIS_HOST` / `REDIS_PORT`（默认 127.0.0.1:6379）
+   - `MYSQL_PASSWORD` = MySQL 密码（必需）
+   - `MYSQL_HOST` / `MYSQL_PORT`（默认 192.168.47.132:3306，虚拟机 MySQL）
+   - `REDIS_HOST` / `REDIS_PORT`（默认 127.0.0.1:6379；虚拟机 Redis 请设 `REDIS_HOST=192.168.47.132`）
    - `WORKER_THREADS`（可选，默认 1）覆盖 `taskhub.worker.threads`
    - IDEA：Run/Debug Configurations → Environment variables 中添加
 4. 运行 `TaskhubApplication.main()` 或 `mvn spring-boot:run`
@@ -74,3 +76,4 @@ curl http://localhost:8080/tasks/1
 - `docs/07-week4-stage-summary.md`：第 4 周阶段总结
 - `docs/08-week5-checklist.md`：前四周自检报告 + 第 5 周（Starter 封装）任务清单
 - `docs/09-hardening-gaps-1-6.md`：自检前六项缺口补齐记录（心跳续租、NOGROUP 自愈、优雅停机、scanner 竞态、配置化、XAUTOCLAIM 游标/流维护）
+- `docs/10-migration-to-vm-mysql.md`：数据迁移到虚拟机 MySQL 5.7 的记录（兼容处理、时区、校验与应用切换）

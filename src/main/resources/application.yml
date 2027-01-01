@@ -1,9 +1,14 @@
 spring:
   datasource:
-    url: jdbc:mysql://127.0.0.1:3306/taskhub?useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    # 2027-01-01 起默认连接虚拟机 MySQL（192.168.47.132，MySQL 5.7.44）；连本地旧库可设 MYSQL_HOST=127.0.0.1
+    url: jdbc:mysql://${MYSQL_HOST:192.168.47.132}:${MYSQL_PORT:3306}/taskhub?useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&characterEncoding=UTF-8
     username: root
     # 密码只通过环境变量 MYSQL_PASSWORD 传入，不写死在任何提交到仓库的文件里
     password: ${MYSQL_PASSWORD:}
+    hikari:
+      # 第 5 周加固：每条连接固定会话时区为东八区——租约/退避/冷却都依赖数据库 NOW()；
+      # 虚拟机 MySQL 5.7 默认 time_zone=SYSTEM/UTC，即使服务端重启丢了 GLOBAL 设置，应用侧仍保持正确时区
+      connection-init-sql: SET time_zone = '+08:00'
   sql:
     init:
       # 启动时自动执行 schema.sql（CREATE TABLE IF NOT EXISTS，可重复执行）
