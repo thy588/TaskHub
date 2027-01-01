@@ -71,3 +71,4 @@ curl http://localhost:8080/tasks/1
 - `docs/05-week3-stage-summary.md`：第 3 周阶段总结
 - `docs/06-week4-lease-xautoclaim-concurrency.md`：第 4 周设计（租约回收、XAUTOCLAIM、relay 多实例、批量并发）
 - `docs/07-week4-stage-summary.md`：第 4 周阶段总结
+- `docs/08-week5-checklist.md`：前四周自检报告 + 第 5 周（Starter 封装）任务清单
