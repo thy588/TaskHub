@@ -111,10 +111,21 @@ public interface TaskMapper {
     List<Task> selectDueWaiting(@Param("limit") int limit, @Param("maxDispatch") int maxDispatch);
 
     /**
-     * scanner 补投时更新投流元数据：dispatch_count+1、last_dispatch_at=NOW()。
+     * scanner 补投时 CAS 更新投流元数据：dispatch_count+1、last_dispatch_at=NOW()。
+     * 守卫 status='WAITING' AND dispatch_count=#{expectedDispatchCount}：
+     * 状态已变或并发 scanner 已抢先补投时返回 0 行，调用方必须放弃本次补投（不写事件）。
      * 与执行侧 retry_count/next_execute_time 严格分工（docs/04 第 5 节定稿修正）。
      */
-    int updateDispatchMeta(@Param("id") Long id);
+    int tryUpdateDispatchMeta(@Param("id") Long id,
+                              @Param("expectedDispatchCount") int expectedDispatchCount);
+
+    /**
+     * 租约续期（心跳）：持有者在执行期间周期性延长 lease_deadline 到 NOW()+leaseSeconds。
+     * 守卫 owner + status='PROCESSING'：所有权丢失后续租返回 0 行。
+     */
+    int renewLease(@Param("id") Long id,
+                   @Param("owner") String owner,
+                   @Param("leaseSeconds") int leaseSeconds);
 
     // ---------- 第 4 周：租约回收（LeaseReclaimer） ----------
 

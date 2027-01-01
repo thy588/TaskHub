@@ -4,10 +4,12 @@ import com.thy588.taskhub.domain.Task;
 import com.thy588.taskhub.domain.TaskStatus;
 import com.thy588.taskhub.handler.TaskHandler;
 import com.thy588.taskhub.handler.TaskHandlerRegistry;
+import com.thy588.taskhub.lease.LeaseRenewer;
 import com.thy588.taskhub.mapper.TaskMapper;
 import com.thy588.taskhub.util.BackoffUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.stereotype.Component;
 
@@ -24,17 +26,25 @@ import java.time.LocalDateTime;
 @Component
 public class StreamMessageProcessor {
 
-    /** 租约时长（秒）：第 4 周监管者据此判断持有者是否失联（claim 时由数据库时钟 NOW()+租约 写入） */
-    public static final int LEASE_SECONDS = 30;
-
     private static final Logger log = LoggerFactory.getLogger(StreamMessageProcessor.class);
 
     private final TaskMapper taskMapper;
     private final TaskHandlerRegistry handlerRegistry;
 
-    public StreamMessageProcessor(TaskMapper taskMapper, TaskHandlerRegistry handlerRegistry) {
+    /** 第 5 周：心跳续期器——执行期间延长租约，避免长任务被监管者误回收 */
+    private final LeaseRenewer leaseRenewer;
+
+    /** 租约时长（秒）：可配 taskhub.worker.lease-seconds，默认 30（第 5 周从常量迁出） */
+    private final int leaseSeconds;
+
+    public StreamMessageProcessor(TaskMapper taskMapper,
+                                  TaskHandlerRegistry handlerRegistry,
+                                  LeaseRenewer leaseRenewer,
+                                  @Value("${taskhub.worker.lease-seconds:30}") int leaseSeconds) {
         this.taskMapper = taskMapper;
         this.handlerRegistry = handlerRegistry;
+        this.leaseRenewer = leaseRenewer;
+        this.leaseSeconds = leaseSeconds;
     }
 
     /**
@@ -93,10 +103,10 @@ public class StreamMessageProcessor {
         }
     }
 
-    /** WAITING 分支：claim 抢占 → 路由处理器执行 → 守卫提交 */
+    /** WAITING 分支：claim 抢占 → 登记心跳 → 路由处理器执行 → 守卫提交 */
     private boolean processWaiting(Task task, String workerId) {
-        // 原子抢占并写租约：租约截止时间由数据库时钟 NOW()+LEASE_SECONDS 计算（与监管者回收条件同源）
-        int claimRows = taskMapper.claim(task.getId(), workerId, LEASE_SECONDS);
+        // 原子抢占并写租约：租约截止时间由数据库时钟 NOW()+leaseSeconds 计算（与监管者回收条件同源）
+        int claimRows = taskMapper.claim(task.getId(), workerId, leaseSeconds);
         //原子操作，update语句会返回影响的行数，影响0行代表抢占失败
         if (claimRows == 0) {
             // 抢占失败：其他工位已领取，或任务未到执行退避时间（claim 守卫的 next_execute_time 条件）
@@ -105,40 +115,46 @@ public class StreamMessageProcessor {
             return true;
         }
 
-        TaskHandler handler = handlerRegistry.getHandler(task.getTaskType());
-        if (handler == null) {
-            // 降级策略 (c)（第 3 周）：未注册类型 → 守卫提交 DEAD + 现场 last_error → ack。
-            // 不再释放回 WAITING：否则 scanner 会重投、Worker 又降级，形成"降级-重投热环"。
-            int deadRows = taskMapper.markDead(task.getId(), workerId, "未注册处理器: " + task.getTaskType());
-            if (deadRows == 0) {
-                // 所有权中途丢失：不 ack，消息留 PEL
-                log.error("[Worker] 任务 {} 未注册类型转 DEAD 提交失败（所有权已丢失），不 ack", task.getId());
+        // 第 5 周心跳：执行期间由 LeaseRenewer 定期延长 lease_deadline；任何结束路径都要注销
+        leaseRenewer.register(task.getId(), workerId);
+        try {
+            TaskHandler handler = handlerRegistry.getHandler(task.getTaskType());
+            if (handler == null) {
+                // 降级策略 (c)（第 3 周）：未注册类型 → 守卫提交 DEAD + 现场 last_error → ack。
+                // 不再释放回 WAITING：否则 scanner 会重投、Worker 又降级，形成"降级-重投热环"。
+                int deadRows = taskMapper.markDead(task.getId(), workerId, "未注册处理器: " + task.getTaskType());
+                if (deadRows == 0) {
+                    // 所有权中途丢失：不 ack，消息留 PEL
+                    log.error("[Worker] 任务 {} 未注册类型转 DEAD 提交失败（所有权已丢失），不 ack", task.getId());
+                    return false;
+                }
+                log.error("[Worker] 任务 {} 的类型 [{}] 未注册处理器，已转 DEAD，ack",
+                        task.getId(), task.getTaskType());
+                return true;
+            }
+
+            String result;
+            try {
+                result = handler.execute(task);
+            } catch (Exception e) {
+                // 业务执行失败，退避三元组：回 WAITING + ack，重试由 scanner 到期触发
+                //如果在执行任务的过程中是服务节点出问题，挂了，是否也会走这条路
+                return handleExecutionFailure(task, workerId, e);
+            }
+
+            int commitRows = taskMapper.markSucceeded(task.getId(), workerId, result);
+            if (commitRows == 0) {
+                // 守卫提交失败：所有权中途丢失（被监管者回收），本次执行结果作废
+                //任务执行成功但是更新状态失败，为什么
+                log.error("[Worker] 任务 {} 守卫提交失败（所有权已丢失），不 ack", task.getId());
                 return false;
             }
-            log.error("[Worker] 任务 {} 的类型 [{}] 未注册处理器，已转 DEAD，ack",
-                    task.getId(), task.getTaskType());
+
+            log.info("[Worker] 任务 {} 执行成功并提交 SUCCEEDED，ack", task.getId());
             return true;
+        } finally {
+            leaseRenewer.unregister(task.getId());
         }
-
-        String result;
-        try {
-            result = handler.execute(task);
-        } catch (Exception e) {
-            // 业务执行失败，退避三元组：回 WAITING + ack，重试由 scanner 到期触发
-            //如果在执行任务的过程中是服务节点出问题，挂了，是否也会走这条路
-            return handleExecutionFailure(task, workerId, e);
-        }
-
-        int commitRows = taskMapper.markSucceeded(task.getId(), workerId, result);
-        if (commitRows == 0) {
-            // 守卫提交失败：所有权中途丢失（被监管者回收），本次执行结果作废
-            //任务执行成功但是更新状态失败，为什么
-            log.error("[Worker] 任务 {} 守卫提交失败（所有权已丢失），不 ack", task.getId());
-            return false;
-        }
-
-        log.info("[Worker] 任务 {} 执行成功并提交 SUCCEEDED，ack", task.getId());
-        return true;
     }
 
     /**

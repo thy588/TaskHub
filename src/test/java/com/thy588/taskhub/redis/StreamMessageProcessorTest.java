@@ -4,10 +4,11 @@ import com.thy588.taskhub.domain.Task;
 import com.thy588.taskhub.domain.TaskStatus;
 import com.thy588.taskhub.handler.TaskHandler;
 import com.thy588.taskhub.handler.TaskHandlerRegistry;
+import com.thy588.taskhub.lease.LeaseRenewer;
 import com.thy588.taskhub.mapper.TaskMapper;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.connection.stream.MapRecord;
@@ -43,12 +44,19 @@ class StreamMessageProcessorTest {
     @Mock
     private TaskHandler handler;
 
-    @InjectMocks
+    @Mock
+    private LeaseRenewer leaseRenewer;
+
     private StreamMessageProcessor processor;
+
+    @BeforeEach
+    void setUp() {
+        processor = new StreamMessageProcessor(taskMapper, handlerRegistry, leaseRenewer, 30);
+    }
 
     private MapRecord<String, ?, ?> recordOf(Long taskId) {
         return StreamRecords.newRecord()
-                .in(TaskStreamConfig.STREAM_KEY)
+                .in("taskhub:stream")
                 .ofMap(Map.of("taskId", String.valueOf(taskId)));
     }
 
@@ -106,6 +114,7 @@ class StreamMessageProcessorTest {
         verify(taskMapper).claim(eq(4L), eq(WORKER_ID), anyInt());
         verify(handlerRegistry, never()).getHandler(anyString());
         verify(handler, never()).execute(any());
+        verify(leaseRenewer, never()).register(anyLong(), anyString());
     }
 
     /** 未注册类型（降级 c）：claim 成功 → 守卫提交 DEAD → 不执行，ack */
@@ -139,6 +148,25 @@ class StreamMessageProcessorTest {
 
         verify(handler).execute(t);
         verify(taskMapper).markSucceeded(eq(6L), eq(WORKER_ID), anyString());
+        // 第 5 周心跳：claim 成功后登记，结束后（含异常路径）注销
+        verify(leaseRenewer).register(eq(6L), eq(WORKER_ID));
+        verify(leaseRenewer).unregister(eq(6L));
+    }
+
+    /** 第 5 周配置化：claim 使用构造时注入的 leaseSeconds（不再是常量 30） */
+    @Test
+    void claimUsesConfiguredLeaseSeconds() {
+        StreamMessageProcessor processorWith45 = new StreamMessageProcessor(taskMapper, handlerRegistry, leaseRenewer, 45);
+        Task t = waitingTask(9L, "send-email");
+        when(taskMapper.selectById(9L)).thenReturn(t);
+        when(taskMapper.claim(eq(9L), eq(WORKER_ID), eq(45))).thenReturn(1);
+        when(handlerRegistry.getHandler("send-email")).thenReturn(handler);
+        when(handler.execute(t)).thenReturn("ok");
+        when(taskMapper.markSucceeded(eq(9L), eq(WORKER_ID), anyString())).thenReturn(1);
+
+        assertTrue(processorWith45.process(recordOf(9L), WORKER_ID));
+
+        verify(taskMapper).claim(eq(9L), eq(WORKER_ID), eq(45));
     }
 
     /** 执行抛异常（路 B）：退避三元组回 WAITING + ack，不提交成功状态 */
@@ -156,6 +184,8 @@ class StreamMessageProcessorTest {
         verify(taskMapper).markFailedRetry(eq(7L), eq(WORKER_ID), any(), anyString());
         verify(taskMapper, never()).markSucceeded(any(), anyString(), any());
         verify(taskMapper, never()).markDead(anyLong(), anyString(), anyString());
+        // 异常路径也必须注销心跳登记
+        verify(leaseRenewer).unregister(eq(7L));
     }
 
     /** 守卫提交失败（所有权丢失）：不 ack */

@@ -43,8 +43,8 @@ public class OutboxRelay {
 
     private static final Logger log = LoggerFactory.getLogger(OutboxRelay.class);
 
-    /** 单轮抢占上限：太小积压处理慢，太大单轮占用连接久 */
-    private static final int BATCH_LIMIT = 50;
+    /** 单轮抢占上限：太小积压处理慢，太大单轮占用连接久（taskhub.relay.batch-limit，默认 50） */
+    private final int batchLimit;
 
     private final OutboxEventMapper outboxEventMapper;
     private final StreamDispatcher streamDispatcher;
@@ -57,12 +57,15 @@ public class OutboxRelay {
 
     public OutboxRelay(OutboxEventMapper outboxEventMapper,
                        StreamDispatcher streamDispatcher,
-                       @Value("${taskhub.relay.lease-seconds:60}") int leaseSeconds) {
+                       @Value("${taskhub.relay.lease-seconds:60}") int leaseSeconds,
+                       @Value("${taskhub.relay.batch-limit:50}") int batchLimit) {
         this.outboxEventMapper = outboxEventMapper;
         this.streamDispatcher = streamDispatcher;
         this.leaseSeconds = leaseSeconds;
+        this.batchLimit = Math.max(1, batchLimit);
         this.relayId = generateRelayId();
-        log.info("[Relay] 实例已初始化: relayId={}, leaseSeconds={}", relayId, leaseSeconds);
+        log.info("[Relay] 实例已初始化: relayId={}, leaseSeconds={}, batchLimit={}",
+                relayId, leaseSeconds, this.batchLimit);
     }
 
     /** relayId = 主机名-UUID前8位：UUID 保证全局唯一，主机名只为运维可读 */
@@ -81,7 +84,7 @@ public class OutboxRelay {
      *
      * <p>批处理耗时必须远小于 leaseSeconds，否则自己的在途事件会被当作过期回收（产生重复转发，下游幂等消化）。
      */
-    @Scheduled(fixedDelay = 5000)
+    @Scheduled(fixedDelayString = "${taskhub.relay.interval-ms:5000}")
     public void relayOnce() {
         // 1. 回收死掉的 relay 实例遗留的 SENDING（租约过期或迁移遗留 claimed_at 为空）
         int stale = outboxEventMapper.resetStaleSending(leaseSeconds);
@@ -91,13 +94,13 @@ public class OutboxRelay {
         }
 
         // 2. CAS 抢占一批 PENDING（写入 owner=本实例、claimed_at=NOW()）
-        int claimed = outboxEventMapper.claimPending(relayId, BATCH_LIMIT);
+        int claimed = outboxEventMapper.claimPending(relayId, batchLimit);
         if (claimed == 0) {
             return; // 无待转发事件
         }
 
         // 3. 只取回本实例抢到的批次（多实例下 SENDING 里可能混着别人的）
-        List<OutboxEvent> batch = outboxEventMapper.selectSending(relayId, BATCH_LIMIT);
+        List<OutboxEvent> batch = outboxEventMapper.selectSending(relayId, batchLimit);
         int sent = 0;
         for (OutboxEvent event : batch) {
             try {

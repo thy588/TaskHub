@@ -6,10 +6,10 @@ import com.thy588.taskhub.domain.Task;
 import com.thy588.taskhub.domain.TaskStatus;
 import com.thy588.taskhub.mapper.OutboxEventMapper;
 import com.thy588.taskhub.mapper.TaskMapper;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.dao.DuplicateKeyException;
@@ -41,8 +41,29 @@ class TaskServiceTest {
     @Mock
     private OutboxEventMapper outboxEventMapper;
 
-    @InjectMocks
     private TaskService taskService;
+
+    @BeforeEach
+    void setUp() {
+        taskService = new TaskService(taskMapper, outboxEventMapper, 3);
+    }
+
+    /** 第 5 周配置化：default-max-retries 来自属性，而不是硬编码 3 */
+    @Test
+    void submitUsesConfiguredDefaultMaxRetries() {
+        TaskService serviceWithFive = new TaskService(taskMapper, outboxEventMapper, 5);
+        doAnswer(invocation -> {
+            Task t = invocation.getArgument(0);
+            t.setId(100L);
+            return 1;
+        }).when(taskMapper).insert(any());
+
+        serviceWithFive.submit("order-max-1", "send-email", "{}");
+
+        ArgumentCaptor<Task> captor = ArgumentCaptor.forClass(Task.class);
+        verify(taskMapper).insert(captor.capture());
+        assertEquals(5, captor.getValue().getMaxRetries());
+    }
 
     /** 场景：重复提交撞唯一索引 → catch 复查返回已存在任务，不写事件 */
     @Test

@@ -14,6 +14,7 @@
 - 第 2 周 ✅ Redis Streams 分发 + 消费者组 + 幂等消费 + 先库后流双写（Worker 随应用启动自动消费）
 - 第 3 周 ✅ Transactional Outbox + 失败重试（指数退避）+ 死信
 - 第 4 周 ✅ 租约回收 + XAUTOCLAIM + 批量拉取 + 多 Worker 并发 + relay 多实例
+- 第 4 周加固 ✅ 心跳续租 + 消费组丢失自愈 + 优雅停机 + scanner CAS + 配置化 + 流维护（见 docs/09）
 - 第 5 周：taskhub-spring-boot-starter 封装
 
 ## 项目结构
@@ -45,7 +46,7 @@ src/main/java/com/thy588/taskhub
 4. 运行 `TaskhubApplication.main()` 或 `mvn spring-boot:run`
    - Redis 不可用时应用启动失败（fail-fast，刻意设计）
    - 应用启动后：自动幂等建消费者组 + 启动后台 Worker 线程消费流；relay/scanner/租约监管者按定时任务运行
-   - 第 4 周可调参数见 `application.yml` 的 `taskhub.*`（worker threads/batch-size/pending-min-idle-seconds、relay lease-seconds、scanner max-dispatch-count）
+   - 可调参数见 `application.yml` 的 `taskhub.*`：stream key/group 与维护、worker threads/batch-size/lease-seconds/心跳、relay 与 scanner 批量/间隔、lease 回收与续租、scheduler 线程池、default-max-retries 等
 
 ## API
 
@@ -72,3 +73,4 @@ curl http://localhost:8080/tasks/1
 - `docs/06-week4-lease-xautoclaim-concurrency.md`：第 4 周设计（租约回收、XAUTOCLAIM、relay 多实例、批量并发）
 - `docs/07-week4-stage-summary.md`：第 4 周阶段总结
 - `docs/08-week5-checklist.md`：前四周自检报告 + 第 5 周（Starter 封装）任务清单
+- `docs/09-hardening-gaps-1-6.md`：自检前六项缺口补齐记录（心跳续租、NOGROUP 自愈、优雅停机、scanner 竞态、配置化、XAUTOCLAIM 游标/流维护）

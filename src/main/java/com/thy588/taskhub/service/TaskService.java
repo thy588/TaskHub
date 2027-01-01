@@ -6,6 +6,7 @@ import com.thy588.taskhub.domain.Task;
 import com.thy588.taskhub.domain.TaskStatus;
 import com.thy588.taskhub.mapper.OutboxEventMapper;
 import com.thy588.taskhub.mapper.TaskMapper;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -23,9 +24,15 @@ public class TaskService {
     private final TaskMapper taskMapper;
     private final OutboxEventMapper outboxEventMapper;
 
-    public TaskService(TaskMapper taskMapper, OutboxEventMapper outboxEventMapper) {
+    /** 默认最大重试次数（taskhub.default-max-retries，默认 3；第 5 周从硬编码迁出） */
+    private final int defaultMaxRetries;
+
+    public TaskService(TaskMapper taskMapper,
+                       OutboxEventMapper outboxEventMapper,
+                       @Value("${taskhub.default-max-retries:3}") int defaultMaxRetries) {
         this.taskMapper = taskMapper;
         this.outboxEventMapper = outboxEventMapper;
+        this.defaultMaxRetries = Math.max(1, defaultMaxRetries);
     }
 
     /**
@@ -53,8 +60,8 @@ public class TaskService {
         task.setPayload(payload);
         task.setStatus(TaskStatus.WAITING);
         task.setRetryCount(0);
-        //这里的最大重试次数可以考虑抽离出来
-        task.setMaxRetries(3);
+        // 第 5 周：最大重试次数从配置读取（taskhub.default-max-retries，默认 3）
+        task.setMaxRetries(defaultMaxRetries);
         // next_execute_time 故意留 NULL = "立即可执行"。
         // 不写应用当前时间的原因（3-M1 集成测试实测发现）：列类型是 DATETIME（无小数秒），
         // MySQL 写入带小数秒的值会四舍五入——17:46:27.700 会被存成 17:46:28，

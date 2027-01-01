@@ -5,6 +5,7 @@ import com.thy588.taskhub.mapper.TaskMapper;
 import com.thy588.taskhub.util.BackoffUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -25,7 +26,7 @@ import java.util.List;
  * </ul>
  *
  * <p>为什么回收也要 retry_count+1：若崩溃不计数，一个让 Worker 必崩的任务会
- * 在 WAITING↔PROCESSING 之间无限循环（docs/01 第 5 节预留的边界）。
+ * 在 WAITING↔PROCESSING 之间无限循环。
  * 回收消耗重试预算后，崩溃循环最多 max_retries 次就会转 DEAD 止损。
  *
  * <p>只改任务行、不写流：回收回 WAITING 的任务到期后由 scanner 补投事件 → relay 转发。
@@ -36,25 +37,30 @@ import java.util.List;
  *
  * <p>test profile 下不启动（集成测试不运行后台线程）。
  */
+//监管者处理的是worker出问题后当前正在执行的任务该怎么重试的问题
+    //扫描者是处理投流的问题
+    //所以，监管者面对的任务应该不需要有重试机制的策略，毕竟问题并不是出在任务本身
 @Component
 @Profile("!test")
 public class LeaseReclaimer {
 
     private static final Logger log = LoggerFactory.getLogger(LeaseReclaimer.class);
 
-    /** 单轮回收上限 */
-    private static final int RECLAIM_LIMIT = 100;
+    /** 单轮回收上限（taskhub.lease.reclaim-limit，默认 100） */
+    private final int reclaimLimit;
 
     private final TaskMapper taskMapper;
 
-    public LeaseReclaimer(TaskMapper taskMapper) {
+    public LeaseReclaimer(TaskMapper taskMapper,
+                          @Value("${taskhub.lease.reclaim-limit:100}") int reclaimLimit) {
         this.taskMapper = taskMapper;
+        this.reclaimLimit = Math.max(1, reclaimLimit);
     }
 
-    /** 每 5 秒扫描一次过期租约 */
-    @Scheduled(fixedDelay = 5000)
+    /** 每轮扫描一次过期租约（间隔 taskhub.lease.reclaim-interval-ms，默认 5s） */
+    @Scheduled(fixedDelayString = "${taskhub.lease.reclaim-interval-ms:5000}")
     public void reclaimOnce() {
-        List<Task> expired = taskMapper.selectExpiredProcessing(RECLAIM_LIMIT);
+        List<Task> expired = taskMapper.selectExpiredProcessing(reclaimLimit);
         if (expired.isEmpty()) {
             return;
         }

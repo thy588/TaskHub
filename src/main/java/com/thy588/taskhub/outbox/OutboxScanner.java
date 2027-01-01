@@ -46,12 +46,12 @@ public class OutboxScanner {
 
     private static final Logger log = LoggerFactory.getLogger(OutboxScanner.class);
 
-    /** 单轮扫描上限 */
-    private static final int SCAN_LIMIT = 100;
-
     private final TaskMapper taskMapper;
     private final OutboxEventMapper outboxEventMapper;
     private final TransactionTemplate transactionTemplate;
+
+    /** 单轮扫描上限（taskhub.scanner.scan-limit，默认 100） */
+    private final int scanLimit;
 
     /**
      * 补投封顶（第 4 周）：dispatch_count 达到该值的任务停止自动补投（留在 WAITING 供人工/告警排查）。
@@ -64,11 +64,13 @@ public class OutboxScanner {
     public OutboxScanner(TaskMapper taskMapper,
                          OutboxEventMapper outboxEventMapper,
                          TransactionTemplate transactionTemplate,
-                         @Value("${taskhub.scanner.max-dispatch-count:20}") int maxDispatchCount) {
+                         @Value("${taskhub.scanner.max-dispatch-count:20}") int maxDispatchCount,
+                         @Value("${taskhub.scanner.scan-limit:100}") int scanLimit) {
         this.taskMapper = taskMapper;
         this.outboxEventMapper = outboxEventMapper;
         this.transactionTemplate = transactionTemplate;
         this.maxDispatchCount = maxDispatchCount;
+        this.scanLimit = Math.max(1, scanLimit);
     }
 
     /** 每 5 秒扫描一次到期任务，通过两道过滤的补投一条事件 */
@@ -76,9 +78,9 @@ public class OutboxScanner {
     //这个扫描器只要是到了退避时间，且事件状态是SENT就直接做重投，缺少判断，任务只要是投流成功，事件状态就是SENT
     //但是没有区分任务是否需要被重新执行，这里的做法是不区分，一股脑全都重新投流，因为下游有守卫兜底
     //已经被执行成功的任务再次投流，下游也不会重新执行，对此无影响。本身就需要被重新执行的任务也同样被投流，这才是主要目的
-    @Scheduled(fixedDelay = 5000)
+    @Scheduled(fixedDelayString = "${taskhub.scanner.interval-ms:5000}")
     public void scanOnce() {
-        List<Task> due = taskMapper.selectDueWaiting(SCAN_LIMIT, maxDispatchCount);
+        List<Task> due = taskMapper.selectDueWaiting(scanLimit, maxDispatchCount);
         if (due.isEmpty()) {
             return;
         }
@@ -93,7 +95,8 @@ public class OutboxScanner {
             if (outboxEventMapper.countActiveByTaskId(task.getId()) > 0) {
                 continue; // 已有活跃事件，relay 会转发，无需补投
             }
-            if (republish(task.getId())) {
+            int expectedDispatchCount = task.getDispatchCount() == null ? 0 : task.getDispatchCount();
+            if (republish(task.getId(), expectedDispatchCount)) {
                 republished++;
             }
         }
@@ -118,19 +121,36 @@ public class OutboxScanner {
     }
 
     /**
-     * 补投：写事件 + 更新投流元数据，必须在同一个事务里。
+     * 补投：CAS 更新投流元数据 + 写事件，必须在同一个事务里（第 5 周竞态修复）。
+     *
+     * <p>顺序与守卫：
+     * <ol>
+     *   <li>先执行 {@code tryUpdateDispatchMeta(id, 扫描时读到的 dispatch_count)}：
+     *       WHERE status='WAITING' AND dispatch_count=期望值；</li>
+     *   <li>影响 0 行 = 任务在"选中→补投"之间已被领取/完成/转 DEAD，或被另一 scanner 抢先补投
+     *       → 直接返回，不写事件（修复此前观测到的 60 任务 62 条事件竞态）；</li>
+     *   <li>影响 1 行 → 同一事务内写 PENDING 事件；插入失败则整体回滚（计数一并回滚）。</li>
+     * </ol>
      * 只写事件，不写流——转发是 relay 的职责。
      */
-    private boolean republish(Long taskId) {
+    private boolean republish(Long taskId, int expectedDispatchCount) {
         try {
-            transactionTemplate.executeWithoutResult(tx -> {
+            Boolean republished = transactionTemplate.execute(tx -> {
+                int rows = taskMapper.tryUpdateDispatchMeta(taskId, expectedDispatchCount);
+                if (rows == 0) {
+                    return false;
+                }
                 OutboxEvent event = new OutboxEvent();
                 event.setTaskId(taskId);
                 event.setStatus(OutboxEventStatus.PENDING);
                 event.setPayload("{\"taskId\":" + taskId + "}");
                 outboxEventMapper.insert(event);
-                taskMapper.updateDispatchMeta(taskId);
+                return true;
             });
+            if (!Boolean.TRUE.equals(republished)) {
+                log.debug("[Scanner] 任务 {} 状态或投流计数已变化（已被领取/完成/并发补投），放弃本次补投", taskId);
+                return false;
+            }
             log.debug("[Scanner] 任务 {} 已补投事件", taskId);
             return true;
         } catch (Exception e) {

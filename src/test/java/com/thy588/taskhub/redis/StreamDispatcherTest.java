@@ -41,9 +41,12 @@ class StreamDispatcherTest {
 
     private StreamDispatcher streamDispatcher;
 
+    private TaskStreamConfig streamConfig;
+
     @BeforeEach
     void setUp() {
-        streamDispatcher = new StreamDispatcher(redisTemplate, new ObjectMapper());
+        streamConfig = new TaskStreamConfig(redisTemplate, "taskhub:stream", "taskhub-workers");
+        streamDispatcher = new StreamDispatcher(redisTemplate, new ObjectMapper(), streamConfig);
     }
 
     /** 事件 payload 被原样写入配置指定的流，消息体只含 taskId 一个字段 */
@@ -60,7 +63,7 @@ class StreamDispatcherTest {
         streamDispatcher.dispatchPayload("{\"taskId\":42}");
 
         assertNotNull(captured[0], "add 应被调用");
-        assertEquals(TaskStreamConfig.STREAM_KEY, captured[0].getStream());
+        assertEquals("taskhub:stream", captured[0].getStream());
         assertEquals(Map.of("taskId", "42"), captured[0].getValue());
     }
 }

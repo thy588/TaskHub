@@ -119,11 +119,29 @@
         LIMIT #{limit}
     </select>
 
-    <!-- scanner 补投的投流元数据：与执行侧 retry_count/next_execute_time 严格分工 -->
-    <update id="updateDispatchMeta">
+    <!--
+        scanner 补投的投流元数据（CAS 版，第 5 周加固）：与执行侧 retry_count/next_execute_time 严格分工。
+        WHERE 带 status='WAITING' 且 dispatch_count = 扫描时读到的值：
+        - 任务在"选中→补投"之间被领取/完成/转 DEAD → 0 行，放弃补投；
+        - 多实例 scanner 同时选中同一任务 → 只有一个能 +1，其余 0 行，不写重复事件。
+        这就是补投竞态（60 任务 62 条事件）的修复点。
+    -->
+    <update id="tryUpdateDispatchMeta">
         UPDATE task
         SET dispatch_count = dispatch_count + 1, last_dispatch_at = NOW(), updated_at = NOW()
-        WHERE id = #{id}
+        WHERE id = #{id} AND status = 'WAITING' AND dispatch_count = #{expectedDispatchCount}
+    </update>
+
+    <!--
+        第 5 周：租约续期（心跳）。持有者在任务执行期间由 LeaseRenewer 周期性调用，
+        把 lease_deadline 推到 NOW()+leaseSeconds。
+        守卫 owner + status：所有权已丢失（被回收/已提交）时不生效，续租自然停止。
+        不增加 retry_count、不动执行侧其他字段。
+    -->
+    <update id="renewLease">
+        UPDATE task
+        SET lease_deadline = DATE_ADD(NOW(), INTERVAL #{leaseSeconds} SECOND), updated_at = NOW()
+        WHERE id = #{id} AND owner = #{owner} AND status = 'PROCESSING'
     </update>
 
     <!-- ========== 第 4 周：租约回收（LeaseReclaimer） ========== -->

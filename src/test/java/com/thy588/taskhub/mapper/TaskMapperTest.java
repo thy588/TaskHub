@@ -183,21 +183,68 @@ class TaskMapperTest {
         assertTrue(result.stream().noneMatch(x -> x.getId().equals(processing.getId())));
     }
 
-    /** 投流元数据：dispatch_count 递增、last_dispatch_at 落值，且不动执行侧字段 */
+    /** 投流元数据 CAS（第 5 周）：期望计数匹配才递增；过期期望值返回 0（防并发/状态竞态）；不动执行侧字段 */
     @Test
-    void updateDispatchMetaIsIndependentOfRetryFields() {
+    void tryUpdateDispatchMetaIsCasAndIndependentOfRetryFields() {
         Task t = newTask("uk-test-013");
         taskMapper.insert(t);
         assertEquals(0, taskMapper.selectById(t.getId()).getDispatchCount());
 
-        assertEquals(1, taskMapper.updateDispatchMeta(t.getId()));
-        assertEquals(1, taskMapper.updateDispatchMeta(t.getId()));
+        assertEquals(1, taskMapper.tryUpdateDispatchMeta(t.getId(), 0));
+        // 同一期望值再来一次：计数已变为 1，CAS 失败（这正是多实例/竞态的拦截点）
+        assertEquals(0, taskMapper.tryUpdateDispatchMeta(t.getId(), 0));
+        assertEquals(1, taskMapper.tryUpdateDispatchMeta(t.getId(), 1));
 
         Task found = taskMapper.selectById(t.getId());
         assertEquals(2, found.getDispatchCount());
         assertNotNull(found.getLastDispatchAt());
         assertEquals(0, found.getRetryCount());
         assertEquals(TaskStatus.WAITING, found.getStatus());
+    }
+
+    /** 投流元数据 CAS 的状态守卫：任务已 PROCESSING / SUCCEEDED 时拒绝补投元数据更新 */
+    @Test
+    void tryUpdateDispatchMetaRejectsNonWaitingTask() {
+        Task processing = newTask("uk-test-013b");
+        taskMapper.insert(processing);
+        assertEquals(1, taskMapper.claim(processing.getId(), "worker-1", 30));
+        assertEquals(0, taskMapper.tryUpdateDispatchMeta(processing.getId(), 0));
+
+        Task succeeded = newTask("uk-test-013c");
+        taskMapper.insert(succeeded);
+        assertEquals(1, taskMapper.claim(succeeded.getId(), "worker-1", 30));
+        assertEquals(1, taskMapper.markSucceeded(succeeded.getId(), "worker-1", "ok"));
+        assertEquals(0, taskMapper.tryUpdateDispatchMeta(succeeded.getId(), 0));
+    }
+
+    /** 租约续期（心跳）：持有者续租把 lease_deadline 推后；非持有者/非 PROCESSING 返回 0 */
+    @Test
+    void renewLeaseExtendsDeadlineAndIsGuardedByOwnerAndStatus() {
+        Task t = newTask("uk-test-013d");
+        taskMapper.insert(t);
+        assertEquals(1, taskMapper.claim(t.getId(), "worker-1", 30));
+        LocalDateTime firstDeadline = taskMapper.selectById(t.getId()).getLeaseDeadline();
+
+        // 其他 owner 续租：失败
+        assertEquals(0, taskMapper.renewLease(t.getId(), "other-worker", 120));
+
+        // 持有者续租：成功，截止时间推迟到 NOW()+120s 附近（明显晚于原来的 +30s）
+        assertEquals(1, taskMapper.renewLease(t.getId(), "worker-1", 120));
+        Task renewed = taskMapper.selectById(t.getId());
+        assertTrue(renewed.getLeaseDeadline().isAfter(firstDeadline.plusSeconds(60)),
+                "续租后截止时间应明显推后");
+        assertTrue(renewed.getLeaseDeadline().isAfter(LocalDateTime.now().plusSeconds(100)));
+        assertEquals(TaskStatus.PROCESSING, renewed.getStatus());
+        assertEquals(0, renewed.getRetryCount());
+
+        // 任务已结束：续租失败
+        assertEquals(1, taskMapper.markSucceeded(t.getId(), "worker-1", "ok"));
+        assertEquals(0, taskMapper.renewLease(t.getId(), "worker-1", 120));
+
+        // WAITING 任务：续租失败
+        Task waiting = newTask("uk-test-013e");
+        taskMapper.insert(waiting);
+        assertEquals(0, taskMapper.renewLease(waiting.getId(), "worker-1", 120));
     }
 
     // ---------- 第 4 周：租约回收 + 投流封顶 ----------
@@ -305,7 +352,7 @@ class TaskMapperTest {
     void selectDueWaitingRespectsDispatchCap() {
         Task t = newTask("uk-test-023");
         taskMapper.insert(t);
-        taskMapper.updateDispatchMeta(t.getId()); // dispatch_count = 1
+        assertEquals(1, taskMapper.tryUpdateDispatchMeta(t.getId(), 0)); // dispatch_count = 1
 
         assertTrue(taskMapper.selectDueWaiting(100, 1).stream().noneMatch(x -> x.getId().equals(t.getId())));
         assertTrue(taskMapper.selectDueWaiting(100, 2).stream().anyMatch(x -> x.getId().equals(t.getId())));

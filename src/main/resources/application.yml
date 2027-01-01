@@ -24,19 +24,53 @@ mybatis:
     map-underscore-to-camel-case: true
 
 taskhub:
+  # 默认最大重试次数（提交时写入 task.max_retries）
+  default-max-retries: 3
+  stream:
+    # 第 5 周：流与消费组名称改为可配置（默认与原常量一致）
+    key: taskhub:stream
+    group: taskhub-workers
+    # 第 5 周：流维护（XTRIM MINID 安全修剪 + 清理死消费者）；失败只记日志
+    maintenance-enabled: true
+    maintenance-interval-ms: 60000
+    # 消费者心跳键 TTL（毫秒）：Worker 每轮循环续期；到期且 pending==0 的消费者才会被清理
+    consumer-heartbeat-ttl-ms: 30000
   worker:
     # 第 4 周：消费线程数（每个线程是消费者组内独立的消费者名，同组竞争）；部署上也可多实例
     threads: ${WORKER_THREADS:1}
     # 第 4 周：单次 XREADGROUP 批量拉取条数
     batch-size: 10
-    # 第 4 周：XAUTOCLAIM 闲置阈值（秒）——必须大于正常执行耗时，且与租约（30s）量级对齐
+    # 第 4 周：XAUTOCLAIM 闲置阈值（秒）——必须大于正常执行耗时
     pending-min-idle-seconds: 60
+    # 第 4 周：XAUTOCLAIM 扫描间隔（毫秒）
+    pending-claim-interval-ms: 5000
+    # 第 5 周：任务租约时长（秒）——claim 时写入 lease_deadline，由心跳续期
+    lease-seconds: 30
+    # 第 5 周：优雅停机等待在途任务完成的最长时间（秒），超时才中断线程
+    shutdown-await-seconds: 15
   relay:
     # 第 4 周：SENDING 租约（秒）——超时未标 SENT 的事件被其他 relay 实例接管重发
     lease-seconds: 60
+    # 第 5 周：单轮抢占/转发批量上限
+    batch-limit: 50
+    # relay 轮询间隔（毫秒）
+    interval-ms: 5000
   scanner:
     # 第 4 周：单任务补投封顶——达到后停止自动补投，留在 WAITING 供排查
     max-dispatch-count: 20
+    # 第 5 周：单轮扫描上限
+    scan-limit: 100
+    # scanner 轮询间隔（毫秒）
+    interval-ms: 5000
+  lease:
+    # 第 5 周：租约监管者轮询间隔 / 单轮回收上限
+    reclaim-interval-ms: 5000
+    reclaim-limit: 100
+    # 第 5 周：心跳续租间隔（毫秒）——应明显小于 lease-seconds（默认 10s vs 30s）
+    renew-interval-ms: 10000
+  scheduler:
+    # 第 5 周：@Scheduled 调度线程池大小（relay/scanner/reclaimer/renewer/maintenance 共用，避免单线程互相阻塞）
+    pool-size: 4
 
 logging:
   level:

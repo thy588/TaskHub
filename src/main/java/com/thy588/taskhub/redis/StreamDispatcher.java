@@ -30,10 +30,14 @@ public class StreamDispatcher {
 
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
+    private final TaskStreamConfig streamConfig;
 
-    public StreamDispatcher(StringRedisTemplate redisTemplate, ObjectMapper objectMapper) {
+    public StreamDispatcher(StringRedisTemplate redisTemplate,
+                            ObjectMapper objectMapper,
+                            TaskStreamConfig streamConfig) {
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
+        this.streamConfig = streamConfig;
     }
 
     /**
@@ -52,10 +56,10 @@ public class StreamDispatcher {
         try {
             RecordId recordId = redisTemplate.opsForStream().add(
                     StreamRecords.newRecord()
-                            .in(TaskStreamConfig.STREAM_KEY)
+                            .in(streamConfig.streamKey())
                             .ofMap(body));
             log.debug("[Dispatch] 事件已写入流 {}，消息 ID={}, body={}",
-                    TaskStreamConfig.STREAM_KEY, recordId, body);
+                    streamConfig.streamKey(), recordId, body);
         } catch (Exception e) {
             throw new IllegalStateException("写入分发流失败: " + payloadJson, e);
         }
